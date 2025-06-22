@@ -1,21 +1,19 @@
 #include <esp_task_wdt.h>
 #include <WiFi.h>
 #include <AsyncTCP.h>
-//#include <ESPAsyncWebServer.h>
+
 #include <WebServer.h>
 #include "time.h"
-#include <RTClib.h>
 #include <NTPClient.h>
 #include <WiFiUdp.h>
-//#include <AsyncTCP.h> TODO not found
+
 #include <EEPROM.h>
-#include <CRC32.h>
 #include <Arduino_JSON.h>
 #include <Update.h>
 
 #include <ArduinoOTA.h>
 
-//CONFIG_ESP32_RTCDATA_IN_FAST_MEM
+CONFIG_ESP32_RTCDATA_IN_FAST_MEM
 
 // Task handling
 TaskHandle_t WebTaskHandle;
@@ -28,10 +26,10 @@ esp_task_wdt_config_t WDT_TIMEOUT;
 
 // NVM Handling
 const int EEPROM_SIZE = 512;
-const int START_WIFI_DATA_ADDRESS = 384;
-const int WIFI_DATA_SIZE = 128;
-const int END_WIFI_DATA_ADDRESS = START_WIFI_DATA_ADDRESS + WIFI_DATA_SIZE;
+const int START_WIFI_SSID_ADDRESS = 416;
+const int START_WIFI_PASSWORD_ADDRESS = START_WIFI_SSID_ADDRESS + 32;
 
+const int NO_ERROR = 0;
 const int ERROR_EEPROM_EMPTY = 1;
 const int ERROR_EEPROM_SSID = 2;
 const int ERROR_EEPROM_PASSWORD = 3;
@@ -46,17 +44,23 @@ struct ChannelData {
   uint32_t factor;                   // 10 microliters  4 bytes
   uint32_t dose[NUM_DOSE_SETTINGS];  //48 byttes
   uint32_t checksum;
-} __attribute((__packed__));  // 60 bytes
-//__NOINIT_ATTR struct ChannelData dosingData[NUM_CHANNELS];  // TODO set memor to fast memory or copy data
-struct ChannelData dosingData[NUM_CHANNELS];  // TODO set memor to fast memory or copy data
+} __attribute((__packed__));                                // 60 bytes
+__NOINIT_ATTR struct ChannelData dosingData[NUM_CHANNELS];  // set memory to fast memory or copy data
 
-const char* AP_SSID = "libreDoser";
+const char* AP_SSID = "libredoser";
 const char* AP_PASSWORD = "libredoser";
 
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 0;
+// Connection timeout
+const int wifiTimeout = 15000;  // 15 seconds
 
-WebServer server(80);
+unsigned long lastCheck = 0;
+const unsigned long checkInterval = 10000;  // Check every 10 seconds
+
+bool inAPMode = false;
+
+const char* ntpServer = "pool.ntp.org";
+
+WebServer server(443);
 
 // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
 const int SUNDAY = 0;
@@ -73,9 +77,8 @@ struct pinConfig {
   uint8_t pinStep;
 };
 
-//struct pinConfig hwConfig[NUM_CHANNELS];
-struct pinConfig hwConfig[2];
-const uint32_t STEPS_PER_REVOLUtioN = 6400;
+struct pinConfig hwConfig[NUM_CHANNELS];
+const uint32_t STEPS_PER_REVOLUTION = 6400;
 
 const int MODE_SCHEDULER = 1;
 const int MODE_CALIBRATION = 2;
@@ -473,11 +476,7 @@ void load_eeprom_data() {
   uint8_t* ptrDosingData = (uint8_t*)&dosingData;
   for (uint16_t address = 0; address < NUM_CHANNELS * sizeof(struct ChannelData); address++) {
     ptrDosingData[address] = EEPROM.read(address);
-    Serial.print(ptrDosingData[address], HEX);
   }
-
-  Serial.println("");
-  Serial.println("Read EEPROM completed");
 }
 
 void write_eeprom_data() {
@@ -485,27 +484,51 @@ void write_eeprom_data() {
   uint8_t* ptrDosingData = (uint8_t*)&dosingData;
   for (uint16_t address = 0; address < NUM_CHANNELS * sizeof(struct ChannelData); address++) {
     EEPROM.write(address, ptrDosingData[address]);
-    Serial.print(ptrDosingData[address], HEX);
   }
   EEPROM.commit();
-  Serial.println("");
   Serial.println("Write EEPROM completed");
 }
 
-void writeWifiCredentials(String SSID, String password) {
-  int address = START_WIFI_DATA_ADDRESS;
-  EEPROM.write(address++, SSID.length());
-  for (uint8_t idxSSID = 0; idxSSID < SSID.length(); idxSSID++) {
-    EEPROM.write(address++, SSID[idxSSID]);
+void writeWifiCredentials(String ssid, String password) {
+  for (uint8_t idxSSID = 0; idxSSID < 32; idxSSID++) {
+    if (idxSSID < ssid.length()) {
+      EEPROM.write(START_WIFI_SSID_ADDRESS + idxSSID, ssid[idxSSID]);
+    } else {
+      EEPROM.write(START_WIFI_SSID_ADDRESS + idxSSID, '\0');
+    }
   }
-  EEPROM.write(address++, 0);
 
-  EEPROM.write(address++, password.length());
-  for (uint8_t idx_password = 0; idx_password < password.length(); idx_password++) {
-    EEPROM.write(address++, password[idx_password]);
+  for (uint8_t idx_password = 0; idx_password < 64; idx_password++) {
+    if (idx_password < password.length()) {
+      EEPROM.write(START_WIFI_PASSWORD_ADDRESS + idx_password, password[idx_password]);
+    } else {
+      EEPROM.write(START_WIFI_PASSWORD_ADDRESS + idx_password, '\0');
+    }
   }
-  EEPROM.write(address++, 0);
-  EEPROM.commit();
+
+  if (EEPROM.commit()) {
+    Serial.println("Write Wifi data completed");
+  } else {
+    Serial.println("Write Wifi data failed!");
+  }
+  delay(100);  // Give time for commit to finish safely
+}
+
+int loadWifiCredentials(char* ssid, char* password) {
+  int connect_ok = NO_ERROR;
+  for (uint8_t idxSSID = 0; idxSSID < 32; idxSSID++) {
+    ssid[idxSSID] = EEPROM.read(START_WIFI_SSID_ADDRESS + idxSSID);
+  }
+  ssid[32] = '\0';
+
+  if (connect_ok == NO_ERROR) {
+    for (uint8_t idx_password = 0; idx_password < 64; idx_password++) {
+      password[idx_password] = EEPROM.read(START_WIFI_PASSWORD_ADDRESS + idx_password);
+    }
+    password[64] = '\0';
+  }
+  Serial.printf("Read WIFI credentials from EEPROM: SSID: \"%s\", password \"%s\"\n", ssid, password);
+  return connect_ok;
 }
 
 String getLastDoseTime() {
@@ -518,8 +541,7 @@ String getLastDoseTime() {
     sprintf(buf1, "%02d:%02d:%02d %02d/%02d/%04d", dosingData[idxChannel].lastDoseTime.tm_hour, dosingData[idxChannel].lastDoseTime.tm_min, dosingData[idxChannel].lastDoseTime.tm_sec, dosingData[idxChannel].lastDoseTime.tm_mday, dosingData[idxChannel].lastDoseTime.tm_mon + 1, dosingData[idxChannel].lastDoseTime.tm_year + 1900);
     status["lastDoseTimeChannel" + String(idxChannel + 1)] = buf1;
   }
-  String jsonString = JSON.stringify(status);
-  return jsonString;
+  return JSON.stringify(status);
 }
 
 String getSchedulerData(uint8_t requestedChannel) {
@@ -574,63 +596,42 @@ void setupHardware() {
     pinMode(hwConfig[idxChannel].pinDir, OUTPUT);
     pinMode(hwConfig[idxChannel].pinStep, OUTPUT);
 
-    // Turn off default
+    // Turn off motor driver default
     digitalWrite(hwConfig[idxChannel].pinEnable, HIGH);
   }
 }
 
+
 void setupWifi() {
 
-  String ssid = "FibreBox_X6-28A2D7";
-  String password = "PAH9Y6PM7666HKAXCR";
+  char ssid[33];
+  char password[65];
 
-  uint8_t ssid_length = 0;
-  uint8_t password_length = 0;
-  uint8_t idx_password = 0;
-  uint8_t connect_ok = 0;
-  /*int address = START_WIFI_DATA_ADDRESS;
+  uint8_t connect_ok = NO_ERROR;
 
-  ssid_length = EEPROM.read(address++);
-  if (ssid_length != 0) {
-    for (uint8_t idxSSID = 0; idxSSID < ssid_length; idxSSID++) {
-      ssid[idxSSID] = EEPROM.read(address++);
-      if (ssid[idxSSID] == 0) break;
-      if (address == END_WIFI_DATA_ADDRESS) {
-        connect_ok = ERROR_EEPROM_SSID;
-        break;
-      }
-    }
-    if (connect_ok == 0) {
-      password_length = EEPROM.read(address++);
-      for (uint8_t idx_password = 0; idx_password < password_length; idx_password++) {
-        password[idx_password] = EEPROM.read(address++);
-        if (password[idx_password] == 0) break;
-        if (address == END_WIFI_DATA_ADDRESS) {
-          connect_ok = ERROR_EEPROM_PASSWORD;
-          break;
-        }
-      }
-    }
-  } else {
-    connect_ok = ERROR_EEPROM_EMPTY;
-  }*/
+  unsigned long startAttemptTime = millis();
 
+  connect_ok = loadWifiCredentials(ssid, password);
 
-
-  // TODO if empty AP Mode
-  // TODO EEPROM.write(0, ledState);
-  if (connect_ok == 0) {
+  if (connect_ok == NO_ERROR) {
     WiFi.mode(WIFI_STA);
     WiFi.begin(ssid, password);
 
-    while (WiFi.status() != WL_CONNECTED) {
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < wifiTimeout) {
       Serial.print('.');
       delay(1000);
     }
-  } else {
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID, AP_PASSWORD);
+    Serial.print('\n');
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.printf("WIFI connected successful to %s\n", ssid);
+      inAPMode = false;
+      return;
+    }
   }
+  inAPMode = true;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  Serial.printf("Could not connect to WIFI, create AP %s\n", AP_SSID);
 }
 
 void setupTime() {
@@ -643,9 +644,6 @@ void MotorDriverTask(void* param) {
   struct tm timeinfo;
 
   // Handle watchdog
-  //WDT_TIMEOUT.timeout_ms = 12000;
-  //WDT_TIMEOUT.trigger_panic = true;
-  //esp_task_wdt_init(&WDT_TIMEOUT);
   esp_task_wdt_add(NULL);
 
   unsigned long startTime;
@@ -660,27 +658,20 @@ void MotorDriverTask(void* param) {
     currentMillis = millis();
     switch (mode) {
       case MODE_SCHEDULER:
-        if (getLocalTime(&timeinfo, 10000)) {  // TODO it's getting stuck inside here
-
-
-
-          if (currentMillis - previousMillis >= interval) {  // TODO fix this chatgpt crap
+        if (getLocalTime(&timeinfo, 10000)) {
+          if (currentMillis - previousMillis >= interval) {
             previousMillis = currentMillis;
 
             sprintf(buff, "%02d:%02d:%02d %02d/%02d/%04d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec, timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year + 1900);
             Serial.println(buff);
-            int currentWeekday = timeinfo.tm_wday;
+            int dayOfWeek = timeinfo.tm_wday;
 
             for (uint8_t idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
 
               // skip channel if checksum is wrong or channel is not calibrated yet
               if (dosingData[idxChannel].factor == 0) continue;  // TODO checksum
-              //Serial.println("I have a factor");
-              //Serial.println(dosingData[idxChannel].factor);
               for (uint8_t idxScheduling = 0; idxScheduling < NUM_DOSE_SETTINGS; idxScheduling++) {
-
-
-                // TODO continue if dosingData are incalid
+                // TODO continue if dosingData are invalid
 
                 // use data as efficient as possible
                 // 15 bit volume
@@ -696,8 +687,7 @@ void MotorDriverTask(void* param) {
                 uint8_t doseOnSaturday = dosingData[idxChannel].dose[idxScheduling] >> 16 & 0x1;
                 uint8_t doseOnSunday = dosingData[idxChannel].dose[idxScheduling] >> 17 & 0x1;
 
-                if ((currentWeekday == SUNDAY && doseOnSunday) || (currentWeekday == MONDAY && doseOnMonday) || (currentWeekday == TUESDAY && doseOnTuesday) || (currentWeekday == WEDNESDAY && doseOnWednesday) || (currentWeekday == THURSDAY && doseOnThursday) || (currentWeekday == FRIDAY && doseOnFriday) || (currentWeekday == SATURDAY && doseOnSaturday)) {
-                  //Serial.println("Today I dose");
+                if ((dayOfWeek == SUNDAY && doseOnSunday) || (dayOfWeek == MONDAY && doseOnMonday) || (dayOfWeek == TUESDAY && doseOnTuesday) || (dayOfWeek == WEDNESDAY && doseOnWednesday) || (dayOfWeek == THURSDAY && doseOnThursday) || (dayOfWeek == FRIDAY && doseOnFriday) || (dayOfWeek == SATURDAY && doseOnSaturday)) {
                   uint32_t hour = (uint32_t)dosingData[idxChannel].dose[idxScheduling] >> 6 & 0x1F;
                   uint32_t minute = (uint32_t)dosingData[idxChannel].dose[idxScheduling] & 0x3F;
 
@@ -706,19 +696,20 @@ void MotorDriverTask(void* param) {
                     uint16_t volume = dosingData[idxChannel].dose[idxScheduling] >> 18;
                     if (volume == 0x3FFF) continue;  // default value from EEPROM
 
-                    uint32_t stepsPerDose = (uint32_t) volume * STEPS_PER_REVOLUtioN / dosingData[idxChannel].factor;
+                    uint32_t stepsPerDose = (uint32_t)volume * STEPS_PER_REVOLUTION / dosingData[idxChannel].factor;
 
-                    // enable stepper
+                    // Enable stepper driver
                     digitalWrite(hwConfig[idxChannel].pinEnable, LOW);
+
+                    // Flush stepsPerDose
                     for (int i = 0; i < stepsPerDose; i++) {
                       digitalWrite(hwConfig[idxChannel].pinStep, HIGH);
-                      delayMicroseconds(200);
+                      delayMicroseconds(2);
                       digitalWrite(hwConfig[idxChannel].pinStep, LOW);
                       delayMicroseconds(200);
                       esp_task_wdt_reset();
-                      //esp_task_wdt_reset_user(MotorDriverTaskWatchdog);
                     }
-                    // disable stepper
+                    // disable stepper driver
                     digitalWrite(hwConfig[idxChannel].pinEnable, HIGH);
 
                     dosingData[idxChannel].lastDoseTime = timeinfo;
@@ -733,15 +724,20 @@ void MotorDriverTask(void* param) {
         }
         break;
       case MODE_CALIBRATION:
+
+        // Enable stepper driver
         digitalWrite(hwConfig[channel].pinEnable, LOW);
-        for (int i = 0; i < STEPS_PER_REVOLUtioN * 25; i++) {
+
+        // Flush 25 revolutions
+        for (int i = 0; i < STEPS_PER_REVOLUTION * 25; i++) {
           digitalWrite(hwConfig[channel].pinStep, HIGH);
-          delayMicroseconds(200);
+          delayMicroseconds(2);  // Short Pulse
           digitalWrite(hwConfig[channel].pinStep, LOW);
           delayMicroseconds(200);
           esp_task_wdt_reset();
-          //esp_task_wdt_reset_user(MotorDriverTaskWatchdog);
         }
+
+        // Disable stepper driver
         digitalWrite(hwConfig[channel].pinEnable, HIGH);
 
         mode = MODE_SCHEDULER;
@@ -751,16 +747,19 @@ void MotorDriverTask(void* param) {
         // remember current flush channel to decide weatcher we change the channel or
         flushchannel = channel;
 
+        // Enable stepper driver
         digitalWrite(hwConfig[channel].pinEnable, LOW);
-        for (int i = 0; i < STEPS_PER_REVOLUtioN * 25; i++) {
+
+        // Flush 25 revolutions
+        for (int i = 0; i < STEPS_PER_REVOLUTION * 25; i++) {
           digitalWrite(hwConfig[channel].pinStep, HIGH);
-          delayMicroseconds(200);
+          delayMicroseconds(2);  // Short Pulse
           digitalWrite(hwConfig[channel].pinStep, LOW);
           delayMicroseconds(200);
-          if (channel != flushchannel) break;
           esp_task_wdt_reset();
-          //esp_task_wdt_reset_user(MotorDriverTaskWatchdog);
         }
+
+        // Disable stepper driver
         digitalWrite(hwConfig[channel].pinEnable, HIGH);
         if (channel == flushchannel || channel == 255) {
           mode = MODE_SCHEDULER;  // switch to scheduler if channel was not switched
@@ -783,8 +782,6 @@ void MotorDriverTask(void* param) {
 }
 
 void WebServerTask(void* param) {
-
-  // TODO check if ram sufficient to revervate max bytes
   Serial.println("Start WebServerTask");
 
   ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
@@ -804,10 +801,8 @@ void WebServerTask(void* param) {
     if (server.hasArg("channel")) {
       uint8_t requestedChannel = (uint8_t)server.arg("channel").toInt();
       String json = getSchedulerData(requestedChannel - 1);
-
       server.send(200, "application/json", json);
     } else {
-
       server.send(200, "text/plain", "No channel received");
     }
   });
@@ -825,7 +820,7 @@ void WebServerTask(void* param) {
       String strIdxChannel = String(idxChannel + 1, DEC);
       if (server.hasArg("CalibrationDataChannel" + strIdxChannel)) {
         uint32_t calibrationVolumeMlPerMinute = (uint32_t)server.arg("CalibrationDataChannel" + strIdxChannel).toInt();
-        dosingData[idxChannel].factor = calibrationVolumeMlPerMinute  /  25;  // Rotations per calibration
+        dosingData[idxChannel].factor = calibrationVolumeMlPerMinute / 25;  // Rotations per calibration
         bValidData = 1;
       }
     }
@@ -837,19 +832,16 @@ void WebServerTask(void* param) {
   });
 
   // Route for root / web page
-  server.on("/setWiFi", HTTP_GET, []() {
-    String ssid;
-    String password;
+  server.on("/setWiFi", HTTP_POST, []() {
     if (server.hasArg("ssid") && server.hasArg("password")) {
-      ssid = server.arg("ssid");
-      password = server.arg("password");
-
       // overwrite EEPROM
-      writeWifiCredentials(ssid, password);
+      writeWifiCredentials(server.arg("ssid"), server.arg("password"));
       // TODO sync retsart with other core
+      server.send(200, "text/plain", "WiFi settings updated");
       esp_restart();
+    } else {
+      server.send(200, "text/plain", "WiFi settings update failed TODO");
     }
-    server.send(200, "text/plain", "WiFi settings updated");
   });
 
 
@@ -878,14 +870,6 @@ void WebServerTask(void* param) {
 
         String strIdxScheduling = String(idxScheduling, DEC);
 
-        bool monday = server.hasArg("monday" + strIdxScheduling);
-        bool tuesday = server.hasArg("tuesday" + strIdxScheduling);
-        bool wednesday = server.hasArg("wednesday" + strIdxScheduling);
-        bool thursday = server.hasArg("thursday" + strIdxScheduling);
-        bool friday = server.hasArg("friday" + strIdxScheduling);
-        bool saturday = server.hasArg("saturday" + strIdxScheduling);
-        bool sunday = server.hasArg("sunday" + strIdxScheduling);
-
         uint8_t hour = 255;
         uint8_t minute = 255;
         uint16_t volume = 0;
@@ -897,10 +881,6 @@ void WebServerTask(void* param) {
 
           hour = strTime.substring(0, colonIndex).toInt();
           minute = strTime.substring(colonIndex + 1).toInt();
-          Serial.print(hour);
-          Serial.print(":");
-          Serial.print(minute);
-          Serial.println("");
         }
         if (server.hasArg("volume" + strIdxScheduling)) {
           volume = (uint16_t)server.arg("volume" + strIdxScheduling).toInt();
@@ -915,13 +895,13 @@ void WebServerTask(void* param) {
         dosingData[writeChannel].dose[idxScheduling] += minute;
         dosingData[writeChannel].dose[idxScheduling] += hour << 6;
 
-        dosingData[writeChannel].dose[idxScheduling] += monday << 11;
-        dosingData[writeChannel].dose[idxScheduling] += tuesday << 12;
-        dosingData[writeChannel].dose[idxScheduling] += wednesday << 13;
-        dosingData[writeChannel].dose[idxScheduling] += thursday << 14;
-        dosingData[writeChannel].dose[idxScheduling] += friday << 15;
-        dosingData[writeChannel].dose[idxScheduling] += saturday << 16;
-        dosingData[writeChannel].dose[idxScheduling] += sunday << 17;
+        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("monday" + strIdxScheduling) << 11;
+        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("tuesday" + strIdxScheduling) << 12;
+        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("wednesday" + strIdxScheduling) << 13;
+        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("thursday" + strIdxScheduling) << 14;
+        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("friday" + strIdxScheduling) << 15;
+        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("saturday" + strIdxScheduling) << 16;
+        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("sunday" + strIdxScheduling) << 17;
 
         dosingData[writeChannel].dose[idxScheduling] += volume << 18;
       }
@@ -948,8 +928,6 @@ void updateOTA() {
   ArduinoOTA.setHostname("libredoser");
 
   // No authentication by default
-  // ArduinoOTA.setPassword("admin");
-
   // Password can be set with it's md5 value as well
   // MD5(admin) = 21232f297a57a5a743894a0e4a801fc3
   ArduinoOTA.setPasswordHash("21232f297a57a5a743894a0e4a801fc3");
@@ -994,12 +972,12 @@ void setup() {
 
   setupHardware();
 
-  setupWifi();
   if (!EEPROM.begin(EEPROM_SIZE)) {
     Serial.println("EEPROM failed to initialise");
   } else {
     Serial.println("EEPROM initialised");
   }
+  setupWifi();
   setupTime();
   load_eeprom_data();
   updateOTA();
