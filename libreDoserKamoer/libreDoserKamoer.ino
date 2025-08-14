@@ -6,6 +6,8 @@
 #include "time.h"
 #include <NTPClient.h>
 #include <WiFiUdp.h>
+#include <Wire.h>
+#include "RTClib.h"
 
 #include <EEPROM.h>
 #include <Arduino_JSON.h>
@@ -13,7 +15,7 @@
 
 #include <ArduinoOTA.h>
 
-CONFIG_ESP32_RTCDATA_IN_FAST_MEM
+// CONFIG_ESP32_RTCDATA_IN_FAST_MEM
 
 // Task handling
 TaskHandle_t WebTaskHandle;
@@ -35,7 +37,7 @@ const int ERROR_EEPROM_SSID = 2;
 const int ERROR_EEPROM_PASSWORD = 3;
 const int ERROR_EEPROM_INVALID_CREDETIONALS = 4;
 
-const int NUM_CHANNELS = 2;
+const int NUM_CHANNELS = 3;
 const int NUM_DOSE_SETTINGS = 12;
 
 
@@ -58,9 +60,13 @@ const unsigned long checkInterval = 10000;  // Check every 10 seconds
 
 bool inAPMode = false;
 
+RTC_DS3231 rtc;
+bool ntpSuccess = false;
 const char* ntpServer = "pool.ntp.org";
+const long  gmtOffset_sec = 0;        // adjust for your timezone
+const int   daylightOffset_sec = 3600; // DST offset
 
-WebServer server(443);
+WebServer server(80);
 
 // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
 const int SUNDAY = 0;
@@ -146,6 +152,7 @@ const char index_html[] PROGMEM = R"rawliteral(
   <h3>Status</h3>
     <a id="lastDoseTimeChannel1"></a><br>
     <a id="lastDoseTimeChannel2"></a><br>
+    <a id="lastDoseTimeChannel3"></a><br>
 </div>
 <div id="Scheduling" class="tabcontent">
   <h3>Scheduling</h3>
@@ -159,7 +166,11 @@ const char index_html[] PROGMEM = R"rawliteral(
         <li>
             <input type="radio" value="2" name="channel" id="2" onclick="getDoseSchedulingTime(2);"/>
             <label for="2">Channel 2</label>
-        </li>        
+        </li>    
+        <li>
+            <input type="radio" value="3" name="channel" id="3" onclick="getDoseSchedulingTime(3);"/>
+            <label for="3">Channel 3</label>
+        </li>      
       </ul>
         <table>
               <tr>
@@ -314,6 +325,7 @@ const char index_html[] PROGMEM = R"rawliteral(
   <form action="calibration">
       <input type="number" id="CalibrationDataChannel1" name="CalibrationDataChannel1" min="0"><br>
       <input type="number" id="CalibrationDataChannel2"  name="CalibrationDataChannel2" min="0"><br>
+      <input type="number" id="CalibrationDataChannel3"  name="CalibrationDataChannel3" min="0"><br>
       <button type="submit">Submit Calibration</button>
     </form>
 </div>
@@ -321,6 +333,7 @@ const char index_html[] PROGMEM = R"rawliteral(
     <h3>Flush</h3>
     <button class="flush-btn" onclick="toggleButton(1)">Flush 1: Off</button>
     <button class="flush-btn" onclick="toggleButton(2)">Flush 2: Off</button>
+    <button class="flush-btn" onclick="toggleButton(3)">Flush 3: Off</button>
 </div>
 <div id="WiFi" class="tabcontent">
     <h3>WiFi Settings</h3>
@@ -355,6 +368,7 @@ function getLastDoseTime(){
             console.log(myObj);
             document.getElementById("lastDoseTimeChannel1").innerHTML = "Channel 1: " + myObj.lastDoseTimeChannel1;
             document.getElementById("lastDoseTimeChannel2").innerHTML = "Channel 2: " + myObj.lastDoseTimeChannel2;
+            document.getElementById("lastDoseTimeChannel3").innerHTML = "Channel 3: " + myObj.lastDoseTimeChannel3;
         }
     };
     xhr.open("GET", "/lastdosetime", true);
@@ -370,6 +384,7 @@ function getCalibrationData(){
             console.log(myObj);
             document.getElementById("CalibrationDataChannel1").value = myObj.calibration1;
             document.getElementById("CalibrationDataChannel2").value = myObj.calibration2;
+            document.getElementById("CalibrationDataChannel3").value = myObj.calibration3;
         }
     };
     xhr.open("GET", "/getcalibration", true);
@@ -584,12 +599,15 @@ String getCalibrationData() {
 void setupHardware() {
   // set pins as output
 
-  hwConfig[0].pinEnable = 27;
-  hwConfig[0].pinDir = 26;
-  hwConfig[0].pinStep = 25;
-  hwConfig[1].pinEnable = 16;
-  hwConfig[1].pinDir = 17;
-  hwConfig[1].pinStep = 18;
+  hwConfig[0].pinEnable = 16;
+  hwConfig[0].pinDir = 17;
+  hwConfig[0].pinStep = 18;
+  hwConfig[1].pinEnable = 27;
+  hwConfig[1].pinDir = 26;
+  hwConfig[1].pinStep = 25;
+  hwConfig[2].pinEnable = 13;
+  hwConfig[2].pinDir = 12;
+  hwConfig[2].pinStep = 14;
   for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
 
     pinMode(hwConfig[idxChannel].pinEnable, OUTPUT);
@@ -635,7 +653,47 @@ void setupWifi() {
 }
 
 void setupTime() {
-  configTime(2 * 3600, 0, "pool.ntp.org");
+  Wire.begin(21, 22);
+
+  if (!rtc.begin()) {
+    Serial.println("Couldn't find RTC");
+    while (1);
+  }
+
+ if (WiFi.status() == WL_CONNECTED) {
+    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo)) {
+      Serial.println("NTP time acquired");
+      ntpSuccess = true;
+
+      // Update DS3231 with NTP time
+      rtc.adjust(DateTime(
+        timeinfo.tm_year + 1900,
+        timeinfo.tm_mon + 1,
+        timeinfo.tm_mday,
+        timeinfo.tm_hour,
+        timeinfo.tm_min,
+        timeinfo.tm_sec
+      ));
+    }
+  }
+
+  // If NTP failed, get time from DS3231
+  if (!ntpSuccess) {
+    Serial.println("Using DS3231 time");
+    DateTime now = rtc.now();
+    struct tm tm;
+    tm.tm_year = now.year() - 1900;
+    tm.tm_mon  = now.month() - 1;
+    tm.tm_mday = now.day();
+    tm.tm_hour = now.hour();
+    tm.tm_min  = now.minute();
+    tm.tm_sec  = now.second();
+    time_t t = mktime(&tm);
+    struct timeval now_tv = { .tv_sec = t };
+    settimeofday(&now_tv, NULL);
+  }
 }
 
 void MotorDriverTask(void* param) {
@@ -700,6 +758,7 @@ void MotorDriverTask(void* param) {
 
                     // Enable stepper driver
                     digitalWrite(hwConfig[idxChannel].pinEnable, LOW);
+                    digitalWrite(hwConfig[channel].pinDir, HIGH);
 
                     // Flush stepsPerDose
                     for (int i = 0; i < stepsPerDose; i++) {
@@ -727,6 +786,7 @@ void MotorDriverTask(void* param) {
 
         // Enable stepper driver
         digitalWrite(hwConfig[channel].pinEnable, LOW);
+        digitalWrite(hwConfig[channel].pinDir, HIGH);
 
         // Flush 25 revolutions
         for (int i = 0; i < STEPS_PER_REVOLUTION * 25; i++) {
@@ -748,21 +808,26 @@ void MotorDriverTask(void* param) {
         flushchannel = channel;
 
         // Enable stepper driver
-        digitalWrite(hwConfig[channel].pinEnable, LOW);
+        digitalWrite(hwConfig[flushchannel].pinEnable, LOW);
+        digitalWrite(hwConfig[flushchannel].pinDir, HIGH);
 
         // Flush 25 revolutions
         for (int i = 0; i < STEPS_PER_REVOLUTION * 25; i++) {
-          digitalWrite(hwConfig[channel].pinStep, HIGH);
+          digitalWrite(hwConfig[flushchannel].pinStep, HIGH);
           delayMicroseconds(2);  // Short Pulse
-          digitalWrite(hwConfig[channel].pinStep, LOW);
+          digitalWrite(hwConfig[flushchannel].pinStep, LOW);
           delayMicroseconds(200);
           esp_task_wdt_reset();
+          if (channel == 255 || channel != flushchannel) {
+            break;
+          }
         }
-
         // Disable stepper driver
-        digitalWrite(hwConfig[channel].pinEnable, HIGH);
-        if (channel == flushchannel || channel == 255) {
-          mode = MODE_SCHEDULER;  // switch to scheduler if channel was not switched
+        digitalWrite(hwConfig[flushchannel].pinEnable, HIGH);
+
+        // switch to scheduler if channel was not switched or button was disabled
+        if (channel == 255 || channel == flushchannel) {
+          mode = MODE_SCHEDULER;  
         }
         break;
       default:
