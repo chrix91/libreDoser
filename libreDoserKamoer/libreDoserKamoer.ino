@@ -758,7 +758,7 @@ void MotorDriverTask(void* param) {
 
                     // Enable stepper driver
                     digitalWrite(hwConfig[idxChannel].pinEnable, LOW);
-                    digitalWrite(hwConfig[channel].pinDir, HIGH);
+                    digitalWrite(hwConfig[idxChannel].pinDir, HIGH);
 
                     // Flush stepsPerDose
                     for (int i = 0; i < stepsPerDose; i++) {
