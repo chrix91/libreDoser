@@ -89,6 +89,7 @@ const uint32_t STEPS_PER_REVOLUTION = 6400;
 const int MODE_SCHEDULER = 1;
 const int MODE_CALIBRATION = 2;
 const int MODE_FLUSH = 3;
+const int MODE_BACK_TO_BOTTLE = 4;
 
 const int FLUSH_TIME = 60000;
 const long interval = 60000;
@@ -105,7 +106,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ESP32 Control Panel</title>
+    <title>LibreDoser Control Panel</title>
     <style>
             body { font-family: Arial, sans-serif; }
         .tab { overflow: hidden; border: 1px solid #ccc; background-color: #f1f1f1; }
@@ -145,6 +146,7 @@ const char index_html[] PROGMEM = R"rawliteral(
   <button class="tablinks" onclick="openTab(event, 'Scheduling')">Scheduling</button>
   <button class="tablinks" onclick="openTab(event, 'Calibration')">Calibration</button>
   <button class="tablinks" onclick="openTab(event, 'Flush')">Flush</button>
+  <button class="tablinks" onclick="openTab(event, 'BackToBottle')">Back to Bottle</button>
   <button class="tablinks" onclick="openTab(event, 'WiFi')">WiFi Settings</button>
   <button class="tablinks" onclick="openTab(event, 'Update')">Update</button>
 </div>
@@ -157,7 +159,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 <div id="Scheduling" class="tabcontent">
   <h3>Scheduling</h3>
     <h3>Channel</h3>
-    <form id="formChannel" action="setchannelschedulingdata">  
+    <form id="formChannel" action="setchannelschedulingdata" method="POST">  
     <ul>
         <li>
             <input type="radio" value="1" name="channel" id="1" onclick="getDoseSchedulingTime(1);" checked="checked"/>
@@ -322,7 +324,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 </div>
 <div id="Calibration" class="tabcontent">
   <h3>Calibration</h3>
-  <form action="calibration">
+  <form action="calibration" method="POST">
       <input type="number" id="CalibrationDataChannel1" name="CalibrationDataChannel1" min="0"><br>
       <input type="number" id="CalibrationDataChannel2"  name="CalibrationDataChannel2" min="0"><br>
       <input type="number" id="CalibrationDataChannel3"  name="CalibrationDataChannel3" min="0"><br>
@@ -334,6 +336,10 @@ const char index_html[] PROGMEM = R"rawliteral(
     <button class="flush-btn" onclick="toggleButton(1)">Flush 1: Off</button>
     <button class="flush-btn" onclick="toggleButton(2)">Flush 2: Off</button>
     <button class="flush-btn" onclick="toggleButton(3)">Flush 3: Off</button>
+</div>
+<div id="BackToBottle" class="tabcontent">
+    <h3>Back To Bottle</h3>
+    <button onclick="sendBackToBottle()">Start</button>
 </div>
 <div id="WiFi" class="tabcontent">
     <h3>WiFi Settings</h3>
@@ -361,7 +367,7 @@ window.onload=function(){
 
 function getLastDoseTime(){
     let xhr = new XMLHttpRequest();
-    xhr.open("GET", "/lastdosetime");
+    xhr.open("POST", "/lastdosetime", true);
     xhr.onreadystatechange = function() {
         if (this.readyState === XMLHttpRequest.DONE && this.status === 200) {
             let myObj = JSON.parse(this.responseText);
@@ -371,13 +377,12 @@ function getLastDoseTime(){
             document.getElementById("lastDoseTimeChannel3").innerHTML = "Channel 3: " + myObj.lastDoseTimeChannel3;
         }
     };
-    xhr.open("GET", "/lastdosetime", true);
     xhr.send();
 }
 
 function getCalibrationData(){
     let xhr = new XMLHttpRequest();
-    xhr.open("GET", "/getcalibration");
+    xhr.open("POST", "/getcalibration");
     xhr.onreadystatechange = function() {
         if (this.readyState === XMLHttpRequest.DONE && this.status === 200) {
             let myObj = JSON.parse(this.responseText);
@@ -387,13 +392,13 @@ function getCalibrationData(){
             document.getElementById("CalibrationDataChannel3").value = myObj.calibration3;
         }
     };
-    xhr.open("GET", "/getcalibration", true);
+    xhr.open("POST", "/getcalibration", true);
     xhr.send();
 }
 
 function getDoseSchedulingTime(channelID){
     let xhr = new XMLHttpRequest();
-    xhr.open("GET", "/getdosescheduling?channel=" + channelID);
+    xhr.open("POST", "/getdosescheduling?channel=" + channelID);
     xhr.onreadystatechange = function() {
         if (this.readyState === XMLHttpRequest.DONE && this.status === 200) {
             let myObj = JSON.parse(this.responseText);
@@ -475,7 +480,12 @@ function calibrationButton(buttonId) {
 
 function sendFlushState(buttonId, state) {
     var xhr = new XMLHttpRequest();
-    xhr.open("GET", `/flush?button=${buttonId}&state=${state}`, true);
+    xhr.open("POST", `/flush?button=${buttonId}&state=${state}`, true);
+    xhr.send();
+}
+function sendBackToBottle() {
+    var xhr = new XMLHttpRequest();
+    xhr.open("POST", `/back2bottle`, true);
     xhr.send();
 }
 </script>
@@ -630,15 +640,22 @@ void setupWifi() {
   unsigned long startAttemptTime = millis();
 
   connect_ok = loadWifiCredentials(ssid, password);
+    Serial.println("Hgh");
 
   if (connect_ok == NO_ERROR) {
-    WiFi.mode(WIFI_STA);
+    Serial.println("Hy");
+    WiFi.disconnect(true, true);
+    Serial.println("Hu");
+    //WiFi.mode(WIFI_STA);
+    Serial.println("Ha");
     WiFi.begin(ssid, password);
+    Serial.println("Ho");
 
     while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < wifiTimeout) {
       Serial.print('.');
       delay(1000);
     }
+    Serial.println("HI");
     Serial.print('\n');
     if (WiFi.status() == WL_CONNECTED) {
       Serial.printf("WIFI connected successful to %s\n", ssid);
@@ -657,7 +674,6 @@ void setupTime() {
 
   if (!rtc.begin()) {
     Serial.println("Couldn't find RTC");
-    while (1);
   }
 
  if (WiFi.status() == WL_CONNECTED) {
@@ -830,6 +846,31 @@ void MotorDriverTask(void* param) {
           mode = MODE_SCHEDULER;  
         }
         break;
+      case MODE_BACK_TO_BOTTLE:
+        // remember current flush channel to decide weatcher we change the channel or
+        for(flushchannel = 0; flushchannel > NUM_CHANNELS; flushchannel++){
+
+        // Enable stepper driver
+        digitalWrite(hwConfig[flushchannel].pinEnable, LOW);
+        digitalWrite(hwConfig[flushchannel].pinDir, LOW);  // reverse direction
+
+        // Revert 25 revolutions
+          for (int i = 0; i < STEPS_PER_REVOLUTION * 50; i++) {
+            digitalWrite(hwConfig[flushchannel].pinStep, HIGH);
+            delayMicroseconds(2);  // Short Pulse
+            digitalWrite(hwConfig[flushchannel].pinStep, LOW);
+            delayMicroseconds(200);
+            esp_task_wdt_reset();
+          }
+        // Disable stepper driver
+        digitalWrite(hwConfig[flushchannel].pinEnable, HIGH);
+
+
+        }
+        // switch to scheduler
+          mode = MODE_SCHEDULER;  
+
+        break;
       default:
         Serial.println("ERROR: Unknown mode");
         break;
@@ -856,13 +897,13 @@ void WebServerTask(void* param) {
     server.send(200, "text/html", index_html);
   });
   // Request for the latest sensor readings
-  server.on("/lastdosetime", HTTP_GET, []() {
+  server.on("/lastdosetime", HTTP_POST, []() {
     String json = getLastDoseTime();
     Serial.println(json);
     server.send(200, "application/json", json);
   });
 
-  server.on("/getdosescheduling", HTTP_GET, []() {
+  server.on("/getdosescheduling", HTTP_POST, []() {
     if (server.hasArg("channel")) {
       uint8_t requestedChannel = (uint8_t)server.arg("channel").toInt();
       String json = getSchedulerData(requestedChannel - 1);
@@ -872,14 +913,14 @@ void WebServerTask(void* param) {
     }
   });
 
-  server.on("/getcalibration", HTTP_GET, []() {
+  server.on("/getcalibration", HTTP_POST, []() {
     String json = getCalibrationData();
     Serial.println(json);
     server.send(200, "application/json", json);
   });
 
 
-  server.on("/calibration", HTTP_GET, []() {
+  server.on("/calibration", HTTP_POST, []() {
     bool bValidData = 0;
     for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
       String strIdxChannel = String(idxChannel + 1, DEC);
@@ -910,7 +951,7 @@ void WebServerTask(void* param) {
   });
 
 
-  server.on("/flush", HTTP_GET, []() {
+  server.on("/flush", HTTP_POST, []() {
     if (server.hasArg("button") && server.hasArg("state")) {
       mode = MODE_FLUSH;
       if (server.arg("state").compareTo("on")) {
@@ -926,7 +967,23 @@ void WebServerTask(void* param) {
     server.send(200, "text/plain", "Command received");
   });
 
-  server.on("/setchannelschedulingdata", HTTP_GET, []() {
+  server.on("/back2bottle", HTTP_POST, []() {
+    if (server.hasArg("button") && server.hasArg("state")) {
+      mode = MODE_BACK_TO_BOTTLE;
+      if (server.arg("state").compareTo("on")) {
+        channel = (uint8_t)server.arg("button").toInt() - 1;
+        Serial.print("Activating Flush: ");
+        Serial.println(channel + 1);
+      } else {
+        channel = 255;
+        Serial.println("Turning Flush off: ");
+      }
+      // Code to activate the specific flush and deactivate others
+    }
+    server.send(200, "text/plain", "Command received");
+  });
+
+  server.on("/setchannelschedulingdata", HTTP_POST, []() {
     Serial.println("setchannelschedulingdata");
     if (server.hasArg("channel")) {
       uint8_t writeChannel = (uint8_t)server.arg("channel").toInt() - 1;
@@ -972,6 +1029,7 @@ void WebServerTask(void* param) {
       }
       // write EEPROM
       write_eeprom_data();
+      server.send(200, "text/plain", "Command received");
     } else {
       server.send(200, "text/plain", "Channel not found");
     }
