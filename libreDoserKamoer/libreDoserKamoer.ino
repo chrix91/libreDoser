@@ -63,8 +63,8 @@ bool inAPMode = false;
 RTC_DS3231 rtc;
 bool ntpSuccess = false;
 const char* ntpServer = "pool.ntp.org";
-const long  gmtOffset_sec = 0;        // adjust for your timezone
-const int   daylightOffset_sec = 3600; // DST offset
+const long gmtOffset_sec = 0;         // adjust for your timezone
+const int daylightOffset_sec = 3600;  // DST offset
 
 WebServer server(80);
 
@@ -90,6 +90,7 @@ const int MODE_SCHEDULER = 1;
 const int MODE_CALIBRATION = 2;
 const int MODE_FLUSH = 3;
 const int MODE_BACK_TO_BOTTLE = 4;
+const int MODE_SINGLE_SHOT = 5;
 
 const int FLUSH_TIME = 60000;
 const long interval = 60000;
@@ -97,8 +98,10 @@ const long interval = 60000;
 bool restartRequest;
 bool restartProhibited;  // Veto from
 
+// inter core comminication globals
 volatile uint8_t mode = MODE_SCHEDULER;
 volatile uint8_t channel = 255;  // off
+volatile uint32_t single_shot_volume = 0;
 
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -144,6 +147,7 @@ const char index_html[] PROGMEM = R"rawliteral(
 <div class="tab">
   <button class="tablinks" onclick="openTab(event, 'Status')">Status</button>
   <button class="tablinks" onclick="openTab(event, 'Scheduling')">Scheduling</button>
+  <button class="tablinks" onclick="openTab(event, 'SingleShot')">SingleShot</button>
   <button class="tablinks" onclick="openTab(event, 'Calibration')">Calibration</button>
   <button class="tablinks" onclick="openTab(event, 'Flush')">Flush</button>
   <button class="tablinks" onclick="openTab(event, 'BackToBottle')">Back to Bottle</button>
@@ -322,6 +326,17 @@ const char index_html[] PROGMEM = R"rawliteral(
         <button type="submit">Submit Schedule</button>
     </form>
 </div>
+<div id="SingleShot" class="tabcontent">
+  <h3>Channel</h3>
+  <p>Select Channel:</p>
+  <label><input type="radio" value="1" name="single_shot_channel" checked> Channel 1</label><br>
+  <label><input type="radio" value="2" name="single_shot_channel"> Channel 2</label><br>
+  <label><input type="radio" value="3" name="single_shot_channel"> Channel 3</label><br>
+
+  <input type="number" name="volume" id="single_shot_volume" min="0">
+  <button onclick="sendSingleShot()">Dose</button>
+
+</div>
 <div id="Calibration" class="tabcontent">
   <h3>Calibration</h3>
   <form action="calibration" method="POST">
@@ -488,6 +503,19 @@ function sendBackToBottle() {
     xhr.open("POST", `/back2bottle`, true);
     xhr.send();
 }
+function sendSingleShot() {
+  const channel = document.querySelector('input[name="single_shot_channel"]:checked').value;
+  const volume = document.getElementById("single_shot_volume").value;
+
+  fetch("/singleshot", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: `channel=${channel}&volume=${volume}`
+  })
+  .then(res => res.text())
+  .then(txt => console.log(txt))
+  .catch(err => console.error(err));
+}
 </script>
 </body>
 </html>
@@ -640,16 +668,12 @@ void setupWifi() {
   unsigned long startAttemptTime = millis();
 
   connect_ok = loadWifiCredentials(ssid, password);
-    Serial.println("Hgh");
+  Serial.println("Hgh");
 
   if (connect_ok == NO_ERROR) {
-    Serial.println("Hy");
     WiFi.disconnect(true, true);
-    Serial.println("Hu");
-    //WiFi.mode(WIFI_STA);
-    Serial.println("Ha");
+    WiFi.mode(WIFI_STA);
     WiFi.begin(ssid, password);
-    Serial.println("Ho");
 
     while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < wifiTimeout) {
       Serial.print('.');
@@ -676,7 +700,7 @@ void setupTime() {
     Serial.println("Couldn't find RTC");
   }
 
- if (WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() == WL_CONNECTED) {
     configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
     struct tm timeinfo;
     if (getLocalTime(&timeinfo)) {
@@ -690,8 +714,7 @@ void setupTime() {
         timeinfo.tm_mday,
         timeinfo.tm_hour,
         timeinfo.tm_min,
-        timeinfo.tm_sec
-      ));
+        timeinfo.tm_sec));
     }
   }
 
@@ -701,11 +724,11 @@ void setupTime() {
     DateTime now = rtc.now();
     struct tm tm;
     tm.tm_year = now.year() - 1900;
-    tm.tm_mon  = now.month() - 1;
+    tm.tm_mon = now.month() - 1;
     tm.tm_mday = now.day();
     tm.tm_hour = now.hour();
-    tm.tm_min  = now.minute();
-    tm.tm_sec  = now.second();
+    tm.tm_min = now.minute();
+    tm.tm_sec = now.second();
     time_t t = mktime(&tm);
     struct timeval now_tv = { .tv_sec = t };
     settimeofday(&now_tv, NULL);
@@ -725,6 +748,7 @@ void MotorDriverTask(void* param) {
   unsigned long currentMillis = 0;
 
   uint8_t flushchannel = 255;
+  uint32_t stepsPerDose = 0;
 
   char buff[20];
 
@@ -770,18 +794,18 @@ void MotorDriverTask(void* param) {
                     uint16_t volume = dosingData[idxChannel].dose[idxScheduling] >> 18;
                     if (volume == 0x3FFF) continue;  // default value from EEPROM
 
-                    uint32_t stepsPerDose = (uint32_t)volume * STEPS_PER_REVOLUTION / dosingData[idxChannel].factor;
+                    stepsPerDose = (uint32_t)volume * STEPS_PER_REVOLUTION / dosingData[idxChannel].factor;
 
                     // Enable stepper driver
                     digitalWrite(hwConfig[idxChannel].pinEnable, LOW);
-                    digitalWrite(hwConfig[channel].pinDir, HIGH);
+                    digitalWrite(hwConfig[idxChannel].pinDir, HIGH);
 
                     // Flush stepsPerDose
                     for (int i = 0; i < stepsPerDose; i++) {
                       digitalWrite(hwConfig[idxChannel].pinStep, HIGH);
-                      delayMicroseconds(2);
+                      delayMicroseconds(5);
                       digitalWrite(hwConfig[idxChannel].pinStep, LOW);
-                      delayMicroseconds(200);
+                      delayMicroseconds(180);
                       esp_task_wdt_reset();
                     }
                     // disable stepper driver
@@ -807,9 +831,9 @@ void MotorDriverTask(void* param) {
         // Flush 25 revolutions
         for (int i = 0; i < STEPS_PER_REVOLUTION * 25; i++) {
           digitalWrite(hwConfig[channel].pinStep, HIGH);
-          delayMicroseconds(2);  // Short Pulse
+          delayMicroseconds(5);  // Short Pulse
           digitalWrite(hwConfig[channel].pinStep, LOW);
-          delayMicroseconds(200);
+          delayMicroseconds(180);
           esp_task_wdt_reset();
         }
 
@@ -830,9 +854,9 @@ void MotorDriverTask(void* param) {
         // Flush 25 revolutions
         for (int i = 0; i < STEPS_PER_REVOLUTION * 25; i++) {
           digitalWrite(hwConfig[flushchannel].pinStep, HIGH);
-          delayMicroseconds(2);  // Short Pulse
+          delayMicroseconds(5);  // Short Pulse
           digitalWrite(hwConfig[flushchannel].pinStep, LOW);
-          delayMicroseconds(200);
+          delayMicroseconds(180);
           esp_task_wdt_reset();
           if (channel == 255 || channel != flushchannel) {
             break;
@@ -843,32 +867,50 @@ void MotorDriverTask(void* param) {
 
         // switch to scheduler if channel was not switched or button was disabled
         if (channel == 255 || channel == flushchannel) {
-          mode = MODE_SCHEDULER;  
+          mode = MODE_SCHEDULER;
         }
         break;
-      case MODE_BACK_TO_BOTTLE:
-        // remember current flush channel to decide weatcher we change the channel or
-        for(flushchannel = 0; flushchannel > NUM_CHANNELS; flushchannel++){
+      case MODE_SINGLE_SHOT:
+        stepsPerDose = (uint32_t)single_shot_volume * STEPS_PER_REVOLUTION / dosingData[channel].factor;
 
         // Enable stepper driver
-        digitalWrite(hwConfig[flushchannel].pinEnable, LOW);
-        digitalWrite(hwConfig[flushchannel].pinDir, LOW);  // reverse direction
+        digitalWrite(hwConfig[channel].pinEnable, LOW);
+        digitalWrite(hwConfig[channel].pinDir, HIGH);
 
-        // Revert 25 revolutions
+        // Flush stepsPerDose
+        for (int i = 0; i < stepsPerDose; i++) {
+          digitalWrite(hwConfig[channel].pinStep, HIGH);
+          delayMicroseconds(5);
+          digitalWrite(hwConfig[channel].pinStep, LOW);
+          delayMicroseconds(180);
+          esp_task_wdt_reset();
+        }
+        // disable stepper driver
+        digitalWrite(hwConfig[channel].pinEnable, HIGH);
+        mode = MODE_SCHEDULER;
+        break;
+
+      case MODE_BACK_TO_BOTTLE:
+        // remember current flush channel to decide weatcher we change the channel or
+        for (flushchannel = 0; flushchannel < NUM_CHANNELS; flushchannel++) {
+
+          // Enable stepper driver
+          digitalWrite(hwConfig[flushchannel].pinEnable, LOW);
+          digitalWrite(hwConfig[flushchannel].pinDir, LOW);  // reverse direction
+
+          // Revert 25 revolutions
           for (int i = 0; i < STEPS_PER_REVOLUTION * 50; i++) {
             digitalWrite(hwConfig[flushchannel].pinStep, HIGH);
-            delayMicroseconds(2);  // Short Pulse
+            delayMicroseconds(5);  // Short Pulse
             digitalWrite(hwConfig[flushchannel].pinStep, LOW);
-            delayMicroseconds(200);
+            delayMicroseconds(180);
             esp_task_wdt_reset();
           }
-        // Disable stepper driver
-        digitalWrite(hwConfig[flushchannel].pinEnable, HIGH);
-
-
+          // Disable stepper driver
+          digitalWrite(hwConfig[flushchannel].pinEnable, HIGH);
         }
         // switch to scheduler
-          mode = MODE_SCHEDULER;  
+        mode = MODE_SCHEDULER;
 
         break;
       default:
@@ -967,19 +1009,19 @@ void WebServerTask(void* param) {
     server.send(200, "text/plain", "Command received");
   });
 
-  server.on("/back2bottle", HTTP_POST, []() {
-    if (server.hasArg("button") && server.hasArg("state")) {
-      mode = MODE_BACK_TO_BOTTLE;
-      if (server.arg("state").compareTo("on")) {
-        channel = (uint8_t)server.arg("button").toInt() - 1;
-        Serial.print("Activating Flush: ");
-        Serial.println(channel + 1);
-      } else {
-        channel = 255;
-        Serial.println("Turning Flush off: ");
-      }
-      // Code to activate the specific flush and deactivate others
+  server.on("/singleshot", HTTP_POST, []() {
+    if (server.hasArg("channel") && server.hasArg("volume")) {
+      mode = MODE_SINGLE_SHOT;
+
+      channel = (uint8_t)server.arg("channel").toInt() - 1;
+      single_shot_volume = (uint32_t)server.arg("volume").toInt();
+      Serial.printf("Dose %u ml on channel: %u\n", single_shot_volume, channel + 1);
     }
+    server.send(200, "text/plain", "Command received");
+  });
+
+  server.on("/back2bottle", HTTP_POST, []() {
+    mode = MODE_BACK_TO_BOTTLE;
     server.send(200, "text/plain", "Command received");
   });
 
