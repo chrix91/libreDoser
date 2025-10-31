@@ -642,7 +642,7 @@ void setupHardware() {
   hwConfig[0].pinStep = 18;
   hwConfig[1].pinEnable = 27;
   hwConfig[1].pinDir = 26;
-  hwConfig[1].pinStep = 25;
+  hwConfig[1].pinStep = 33;
   hwConfig[2].pinEnable = 13;
   hwConfig[2].pinDir = 12;
   hwConfig[2].pinStep = 14;
