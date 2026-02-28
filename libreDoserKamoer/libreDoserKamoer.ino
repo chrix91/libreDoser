@@ -20,16 +20,13 @@
 // Task handling
 TaskHandle_t WebTaskHandle;
 TaskHandle_t MotorDriverTaskHandle;
+TaskHandle_t serialReaderTaskHandle;
 
 static esp_task_wdt_user_handle_t WebTaskWatchdog;
 static esp_task_wdt_user_handle_t MotorDriverTaskWatchdog;
 
 esp_task_wdt_config_t WDT_TIMEOUT;
 
-// NVM Handling
-const int EEPROM_SIZE = 512;
-const int START_WIFI_SSID_ADDRESS = 416;
-const int START_WIFI_PASSWORD_ADDRESS = START_WIFI_SSID_ADDRESS + 32;
 
 const int NO_ERROR = 0;
 const int ERROR_EEPROM_EMPTY = 1;
@@ -39,34 +36,837 @@ const int ERROR_EEPROM_INVALID_CREDETIONALS = 4;
 
 const int NUM_CHANNELS = 3;
 const int NUM_DOSE_SETTINGS = 12;
+// note: the ESP32 boot ROM always prints its startup log at 74 880 baud
+// (this is independent of the value below).  If the serial monitor is left at
+// 38 400 you will see the initial boot text as gibberish.  For convenience we
+// use the more common 115 200 for the application itself.
+// note: the ESP32 boot ROM always prints its startup log at 74 880 baud
+// (this is independent of the value below).  If the serial monitor is left at
+// 38 400 you will see the initial boot text as gibberish.  For convenience we
+// use the more common 115 200 for the application itself.
+const int UART_BAUD = 115200;
 
+// the MKS SERVO42D module speaks 38 400 baud on Serial1 (pins 44/43)
+const int SERVO_BAUD = 38400;
+const int PULSES_PER_REVOLUTION = 3200;
+const int REVOLUTIONS_PER_FLUSH = 25;
+const int ACCELERATION = 128;
+const int MAX_SPEED = 350;
+
+// ================= Read-only commands =================
+const uint8_t CODE_READ_ENCODER_MULTI_TURN = 0x30;
+const uint8_t CODE_READ_IO_STATUS = 0x34;
+const uint8_t CODE_READ_VERSION = 0x40;
+const uint8_t CODE_READ_USER_ID = 0x42;
+const uint8_t CODE_READ_ALL_PARAMS = 0x47;
+const uint8_t CODE_READ_STATUS = 0x48;
+
+// ================= Write-only / control commands =================
+const uint8_t CODE_CALIBRATE_ENCODER = 0x80;
+const uint8_t CODE_SET_WORK_MODE = 0x82;
+const uint8_t WORK_MODE_SR_OPEN = 0x03;
+const uint8_t WORK_MODE_SR_CLOSE = 0x04;
+const uint8_t CODE_SET_WORK_CURRENT = 0x83;
+const uint8_t CODE_SET_SUBDIVISIONS = 0x84;
+const uint8_t CODE_AUTOMATIC_SCREEN_OFF = 0x87;
+const uint8_t CODE_SET_HOLD_CURRENT = 0x9B;
+const uint8_t CODE_SET_MICROSTEP_INTERP = 0x89;
+const uint8_t CODE_SET_BAUDRATE = 0x8A;
+const uint8_t CODE_SET_SLAVE_ADDRESS = 0x8B;
+const uint8_t CODE_SET_RESPONSE_METHOD = 0x8C;
+const uint8_t CODE_SET_GROUP_ADDRESS = 0x8D;
+const uint8_t CODE_SET_MODBUS_MODE = 0x8E;
+const uint8_t CODE_SET_BUTTON_LOCK = 0x8F;
+const uint8_t CODE_SET_LIMIT_TRIGGER_LEVEL = 0x90;
+const uint8_t CODE_GO_HOME = 0x91;
+const uint8_t CODE_RESTORE_DEFAULTS = 0x92;
+const uint8_t CODE_SET_HOME_PARAMS = 0x94;
+const uint8_t CODE_SET_POSITION_THRESHOLD = 0x95;
+const uint8_t CODE_SET_HEARTBEAT_TIME = 0x98;
+const uint8_t CODE_SET_PORT_MODE = 0x9F;
+const uint8_t CODE_SET_LIMIT_REMAP = 0x9E;
+const uint8_t CODE_SINGLE_ZERO_MODE = 0x9A;
+
+// ================= Read / write parameter blocks =================
+const uint8_t CODE_WRITE_ALL_PARAMS = 0x46;
+
+// ================= IAP / system control =================
+const uint8_t CODE_IAP_CONTROL = 0x50;
+
+// ================= Motion commands =================
+const uint8_t CODE_SPEED_MODE_RUN = 0xF6;
+const uint8_t CODE_EMERGENCY_STOP = 0xF7;
+
+// ================= Multi-motor / sync =================
+const uint8_t CODE_POSITION_MODE = 0xFD;
+const uint8_t CODE_LONG_FRAME = 0xFC;
+
+struct DoseDate {
+  uint32_t volume_ul;
+  uint8_t hour;
+  uint8_t minute;
+  bool monday;
+  bool tuesday;
+  bool wednesday;
+  bool thursday;
+  bool friday;
+  bool saturday;
+  bool sunday;
+} __attribute((__packed__));
 
 struct ChannelData {
-  struct tm lastDoseTime;            // 8 byte
-  uint32_t factor;                   // 10 microliters  4 bytes
-  uint32_t dose[NUM_DOSE_SETTINGS];  //48 byttes
+  struct tm lastDoseTime;  // 8 byte
+  uint32_t factor;         // 10 microliters  4 bytes
+  DoseDate dose[NUM_DOSE_SETTINGS];
   uint32_t checksum;
 } __attribute((__packed__));                                // 60 bytes
 __NOINIT_ATTR struct ChannelData dosingData[NUM_CHANNELS];  // set memory to fast memory or copy data
 
-const char* AP_SSID = "libredoser";
-const char* AP_PASSWORD = "libredoser";
+// Serial frame buffering
+struct SerialFrame {
+  uint32_t timestamp_ms;  // Milliseconds since startup
+  uint8_t frame[64];
+  size_t length;
+  bool is_response;       // true for response, false for command
+};
+
+const int FRAME_BUFFER_SIZE = 50;
+SerialFrame frame_buffer[FRAME_BUFFER_SIZE];
+int frame_buffer_head = 0;
+int frame_buffer_count = 0;
+
+void add_frame_to_buffer(const uint8_t* data, size_t len, bool is_response) {
+  frame_buffer[frame_buffer_head].timestamp_ms = millis();
+  memcpy(frame_buffer[frame_buffer_head].frame, data, len);
+  frame_buffer[frame_buffer_head].length = len;
+  frame_buffer[frame_buffer_head].is_response = is_response;
+  frame_buffer_head = (frame_buffer_head + 1) % FRAME_BUFFER_SIZE;
+  if (frame_buffer_count < FRAME_BUFFER_SIZE) {
+    frame_buffer_count++;
+  }
+}
 
 // Connection timeout
 const int wifiTimeout = 15000;  // 15 seconds
-
-unsigned long lastCheck = 0;
-const unsigned long checkInterval = 10000;  // Check every 10 seconds
-
 bool inAPMode = false;
 
-RTC_DS3231 rtc;
-bool ntpSuccess = false;
-const char* ntpServer = "pool.ntp.org";
-const long  gmtOffset_sec = 0;        // adjust for your timezone
-const int   daylightOffset_sec = 3600; // DST offset
+const char* AP_SSID = "libredoser";
+const char* AP_PASSWORD = "libredoser";
 
 WebServer server(80);
+const char index_html[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<script src='https://ajax.googleapis.com/ajax/libs/jquery/3.2.1/jquery.min.js'></script>
+
+	<title>Libre-Doser Control Panel</title>
+
+	<style>
+		body {
+			font-family: Arial, sans-serif;
+		}
+
+		.tab {
+			display: flex;
+			border: 1px solid #ccc;
+			background: #f1f1f1;
+		}
+
+		.tab button {
+			padding: 14px 16px;
+			border: none;
+			background: none;
+			cursor: pointer;
+			font-size: 16px;
+		}
+
+		.tab button.active {
+			background: #ccc;
+		}
+
+		.tabcontent {
+			display: none;
+			padding: 12px;
+			border: 1px solid #ccc;
+			border-top: none;
+		}
+
+		.flush-btn {
+			padding: 10px 20px;
+			margin: 5px;
+			font-size: 16px;
+			border: none;
+			border-radius: 5px;
+			color: #fff;
+			background: #f44336;
+			cursor: pointer;
+		}
+
+		.flush-btn.active {
+			background: #4CAF50;
+		}
+	</style>
+</head>
+
+<body>
+
+	<nav class="tab">
+		<button data-tab="Status" class="tablinks">Status</button>
+		<button data-tab="Scheduling" class="tablinks">Scheduling</button>
+		<button data-tab="SingleShot" class="tablinks">SingleShot</button>
+		<button data-tab="Calibration" class="tablinks">Calibration</button>
+		<button data-tab="Flush" class="tablinks">Flush</button>
+		<button data-tab="BackToBottle" class="tablinks">Back to Bottle</button>
+		<button data-tab="SERVO42D" class="tablinks">SERVO42D</button>
+		<button data-tab="SerialLog" class="tablinks">Serial Log</button>
+		<button data-tab="WiFi" class="tablinks">WiFi</button>
+		<button data-tab="Update" class="tablinks">Update</button>
+	</nav>
+
+	<section id="Status" class="tabcontent">
+		<h3>Status</h3>
+		<p id="last_dose_time_channel1"></p>
+		<p id="last_dose_time_channel2"></p>
+		<p id="last_dose_time_channel3"></p>
+	</section>
+
+	<section id="Scheduling" class="tabcontent">
+		<h3>Scheduling</h3>
+		<h3>Channel</h3>
+		<form id="formChannel">
+			<ul>
+				<li>
+					<input type="radio" value="1" name="channel" id="1" onclick="getDoseSchedulingTime(1);"
+						checked="checked" />
+					<label for="1">Channel 1</label>
+				</li>
+				<li>
+					<input type="radio" value="2" name="channel" id="2" onclick="getDoseSchedulingTime(2);" />
+					<label for="2">Channel 2</label>
+				</li>
+				<li>
+					<input type="radio" value="3" name="channel" id="3" onclick="getDoseSchedulingTime(3);" />
+					<label for="3">Channel 3</label>
+				</li>
+			</ul>
+			<table>
+				<tr>
+					<th class="day">Mon</th>
+					<th class="day">Tue</th>
+					<th class="day">Wed</th>
+					<th class="day">Thu</th>
+					<th class="day">Fri</th>
+					<th class="day">Sat</th>
+					<th class="day">Sun</th>
+					<th class="time">Time</th>
+					<th class="time">Volume</th>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday0" name="monday0"></td>
+					<td class="day"><input type="checkbox" id="tuesday0" name="tuesday0"></td>
+					<td class="day"><input type="checkbox" id="wednesday0" name="wednesday0"></td>
+					<td class="day"><input type="checkbox" id="thursday0" name="thursday0"></td>
+					<td class="day"><input type="checkbox" id="friday0" name="friday0"></td>
+					<td class="day"><input type="checkbox" id="saturday0" name="saturday0"></td>
+					<td class="day"><input type="checkbox" id="sunday0" name="sunday0"></td>
+					<td class="time"><input type="time" name="time0" id="time0" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume0" id="volume0" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday1" name="monday1"></td>
+					<td class="day"><input type="checkbox" id="tuesday1" name="tuesday1"></td>
+					<td class="day"><input type="checkbox" id="wednesday1" name="wednesday1"></td>
+					<td class="day"><input type="checkbox" id="thursday1" name="thursday1"></td>
+					<td class="day"><input type="checkbox" id="friday1" name="friday1"></td>
+					<td class="day"><input type="checkbox" id="saturday1" name="saturday1"></td>
+					<td class="day"><input type="checkbox" id="sunday1" name="sunday1"></td>
+					<td class="time"><input type="time" name="time1" id="time1" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume1" id="volume1" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday2" name="monday2"></td>
+					<td class="day"><input type="checkbox" id="tuesday2" name="tuesday2"></td>
+					<td class="day"><input type="checkbox" id="wednesday2" name="wednesday2"></td>
+					<td class="day"><input type="checkbox" id="thursday2" name="thursday2"></td>
+					<td class="day"><input type="checkbox" id="friday2" name="friday2"></td>
+					<td class="day"><input type="checkbox" id="saturday2" name="saturday2"></td>
+					<td class="day"><input type="checkbox" id="sunday2" name="sunday2"></td>
+					<td class="time"><input type="time" name="time2" id="time2" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume2" id="volume2" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday3" name="monday3"></td>
+					<td class="day"><input type="checkbox" id="tuesday3" name="tuesday3"></td>
+					<td class="day"><input type="checkbox" id="wednesday3" name="wednesday3"></td>
+					<td class="day"><input type="checkbox" id="thursday3" name="thursday3"></td>
+					<td class="day"><input type="checkbox" id="friday3" name="friday3"></td>
+					<td class="day"><input type="checkbox" id="saturday3" name="saturday3"></td>
+					<td class="day"><input type="checkbox" id="sunday3" name="sunday3"></td>
+					<td class="time"><input type="time" name="time3" id="time3" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume3" id="volume3" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday4" name="monday4"></td>
+					<td class="day"><input type="checkbox" id="tuesday4" name="tuesday4"></td>
+					<td class="day"><input type="checkbox" id="wednesday4" name="wednesday4"></td>
+					<td class="day"><input type="checkbox" id="thursday4" name="thursday4"></td>
+					<td class="day"><input type="checkbox" id="friday4" name="friday4"></td>
+					<td class="day"><input type="checkbox" id="saturday4" name="saturday4"></td>
+					<td class="day"><input type="checkbox" id="sunday4" name="sunday4"></td>
+					<td class="time"><input type="time" name="time4" id="time4" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume4" id="volume4" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday5" name="monday5"></td>
+					<td class="day"><input type="checkbox" id="tuesday5" name="tuesday5"></td>
+					<td class="day"><input type="checkbox" id="wednesday5" name="wednesday5"></td>
+					<td class="day"><input type="checkbox" id="thursday5" name="thursday5"></td>
+					<td class="day"><input type="checkbox" id="friday5" name="friday5"></td>
+					<td class="day"><input type="checkbox" id="saturday5" name="saturday5"></td>
+					<td class="day"><input type="checkbox" id="sunday5" name="sunday5"></td>
+					<td class="time"><input type="time" name="time5" id="time5" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume5" id="volume5" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday6" name="monday6"></td>
+					<td class="day"><input type="checkbox" id="tuesday6" name="tuesday6"></td>
+					<td class="day"><input type="checkbox" id="wednesday6" name="wednesday6"></td>
+					<td class="day"><input type="checkbox" id="thursday6" name="thursday6"></td>
+					<td class="day"><input type="checkbox" id="friday6" name="friday6"></td>
+					<td class="day"><input type="checkbox" id="saturday6" name="saturday6"></td>
+					<td class="day"><input type="checkbox" id="sunday6" name="sunday6"></td>
+					<td class="time"><input type="time" name="time6" id="time6" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume6" id="volume6" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday7" name="monday7"></td>
+					<td class="day"><input type="checkbox" id="tuesday7" name="tuesday7"></td>
+					<td class="day"><input type="checkbox" id="wednesday7" name="wednesday7"></td>
+					<td class="day"><input type="checkbox" id="thursday7" name="thursday7"></td>
+					<td class="day"><input type="checkbox" id="friday7" name="friday7"></td>
+					<td class="day"><input type="checkbox" id="saturday7" name="saturday7"></td>
+					<td class="day"><input type="checkbox" id="sunday7" name="sunday7"></td>
+					<td class="time"><input type="time" name="time7" id="time7" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume7" id="volume7" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday8" name="monday8"></td>
+					<td class="day"><input type="checkbox" id="tuesday8" name="tuesday8"></td>
+					<td class="day"><input type="checkbox" id="wednesday8" name="wednesday8"></td>
+					<td class="day"><input type="checkbox" id="thursday8" name="thursday8"></td>
+					<td class="day"><input type="checkbox" id="friday8" name="friday8"></td>
+					<td class="day"><input type="checkbox" id="saturday8" name="saturday8"></td>
+					<td class="day"><input type="checkbox" id="sunday8" name="sunday8"></td>
+					<td class="time"><input type="time" name="time8" id="time8" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume8" id="volume8" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday9" name="monday9"></td>
+					<td class="day"><input type="checkbox" id="tuesday9" name="tuesday9"></td>
+					<td class="day"><input type="checkbox" id="wednesday9" name="wednesday9"></td>
+					<td class="day"><input type="checkbox" id="thursday9" name="thursday9"></td>
+					<td class="day"><input type="checkbox" id="friday9" name="friday9"></td>
+					<td class="day"><input type="checkbox" id="saturday9" name="saturday9"></td>
+					<td class="day"><input type="checkbox" id="sunday9" name="sunday9"></td>
+					<td class="time"><input type="time" name="time9" id="time9" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume9" id="volume9" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday10" name="monday10"></td>
+					<td class="day"><input type="checkbox" id="tuesday10" name="tuesday10"></td>
+					<td class="day"><input type="checkbox" id="wednesday10" name="wednesday10"></td>
+					<td class="day"><input type="checkbox" id="thursday10" name="thursday10"></td>
+					<td class="day"><input type="checkbox" id="friday10" name="friday10"></td>
+					<td class="day"><input type="checkbox" id="saturday10" name="saturday10"></td>
+					<td class="day"><input type="checkbox" id="sunday10" name="sunday10"></td>
+					<td class="time"><input type="time" name="time10" id="time10" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume10" id="volume10" min="0"></td>
+				</tr>
+				<tr>
+					<td class="day"><input type="checkbox" id="monday11" name="monday11"></td>
+					<td class="day"><input type="checkbox" id="tuesday11" name="tuesday11"></td>
+					<td class="day"><input type="checkbox" id="wednesday11" name="wednesday11"></td>
+					<td class="day"><input type="checkbox" id="thursday11" name="thursday11"></td>
+					<td class="day"><input type="checkbox" id="friday11" name="friday11"></td>
+					<td class="day"><input type="checkbox" id="saturday11" name="saturday11"></td>
+					<td class="day"><input type="checkbox" id="sunday11" name="sunday11"></td>
+					<td class="time"><input type="time" name="time11" id="time11" min="00:00" max="23:59"></td>
+					<td class="time"><input type="number" name="volume11" id="volume11" min="0"></td>
+				</tr>
+			</table>
+		</form>
+		<button class="submit_scheduling_btn">Submit Schedule</button>
+	</section>
+
+	<section id="SingleShot" class="tabcontent">
+		<h3>Channel</h3>
+		<p>Select Channel:</p>
+		<label><input type="radio" value="1" name="single_shot_channel" checked> Channel 1</label><br>
+		<label><input type="radio" value="2" name="single_shot_channel"> Channel 2</label><br>
+		<label><input type="radio" value="3" name="single_shot_channel"> Channel 3</label><br>
+
+		<input type="number" name="volume" id="single_shot_volume" min="0">
+		<button onclick="sendSingleShot()">Dose</button>
+
+	</section>
+
+	<section id="Calibration" class="tabcontent">
+		<h3>Calibration</h3>
+		<form>
+			<label>Channel 1 <input type="number" id="calibration1" min="0"></label><br>
+			<label>Channel 2 <input type="number" id="calibration2" min="0"></label><br>
+			<label>Channel 3 <input type="number" id="calibration3" min="0"></label><br>
+		</form>
+		<button class="submit_calibration_btn">Save</button>
+	</section>
+
+	<section id="Flush" class="tabcontent">
+		<h3>Flush</h3>
+		<button class="flush-btn" data-id="1">Flush 1: Off</button>
+		<button class="flush-btn" data-id="2">Flush 2: Off</button>
+		<button class="flush-btn" data-id="3">Flush 3: Off</button>
+	</section>
+
+	<section id="BackToBottle" class="tabcontent">
+		<h3>Back To Bottle</h3>
+		<button onclick="sendBackToBottle()">Start</button>
+	</section>
+
+	<section id="SERVO42D" class="tabcontent">
+		<button onclick="calibrate_servo_driver(1)">Treiber 1 kalibrieren</button>
+		<button onclick="calibrate_servo_driver(2)">Treiber 2 kalibrieren</button>
+		<button onclick="calibrate_servo_driver(3)">Treiber 3 kalibrieren</button>
+	</section>
+
+	<section id="SerialLog" class="tabcontent">
+		<h3>Serial Communication Log</h3>
+		<button onclick="clearSerialLog()">Clear Log</button>
+		<div id="serial_log_content" style="border: 1px solid #ccc; padding: 10px; margin-top: 10px; max-height: 500px; overflow-y: auto; background-color: #f5f5f5; font-family: monospace; font-size: 12px;"></div>
+	</section>
+
+	<section id="WiFi" class="tabcontent">
+		<h3>WiFi Settings</h3>
+		<form action="/set_wifi" method="POST">
+			<label for="ssid">SSID:</label>
+			<input type="text" id="ssid" name="ssid" required>
+			<label for="password">Password:</label>
+			<input type="password" id="password" name="password" required>
+			<button type="submit">Connect</button>
+		</form>
+	</section>
+
+	<section id="Update" class="tabcontent">
+		<form method='POST' action='#' enctype='multipart/form-data' id='upload_form'>
+			<input type='file' name='update'>
+			<input type='submit' value='Update'>
+		</form>
+		<section id='prg'>progress: 0%</section>
+	</section>
+
+	<script>
+		document.addEventListener("DOMContentLoaded", () => {
+			initTabs();
+			getDoseSchedulingTime(1);
+			updateSchedulingData();
+			updateCalibrationData();
+			initFlushButtons();
+			loadStatus();
+			loadCalibration();
+		});
+
+		function initTabs() {
+			const tabs = document.querySelectorAll(".tablinks");
+			tabs.forEach(btn => {
+				btn.addEventListener("click", () => {
+					document.querySelectorAll(".tabcontent").forEach(c => c.style.display = "none");
+					tabs.forEach(b => b.classList.remove("active"));
+					document.getElementById(btn.dataset.tab).style.display = "block";
+					btn.classList.add("active");
+				
+				// Load serial log when SerialLog tab is clicked
+				if (btn.dataset.tab === "SerialLog") {
+					loadSerialLog();
+				}
+			});
+		});
+		tabs[0].click();
+	}
+
+		function loadStatus() {
+			fetch("/lastdosetime")
+				.then(r => r.json())
+				.then(d => {
+					last_dose_time_channel1.textContent = `Channel 1: ${d.last_dose_time_channel1}`;
+					last_dose_time_channel2.textContent = `Channel 2: ${d.last_dose_time_channel2}`;					
+					last_dose_time_channel3.textContent = `Channel 3: ${d.last_dose_time_channel3}`;
+				});
+		}
+	function loadSerialLog() {
+		fetch("/get_serial_log")
+			.then(r => r.json())
+			.then(data => {
+				const logDiv = document.getElementById("serial_log_content");
+				logDiv.innerHTML = "";
+				
+				if (!data || data.length === 0) {
+					logDiv.innerHTML = "<p style='color: #999;'>No frames logged yet</p>";
+					return;
+				}
+				
+				data.forEach((frame, index) => {
+					const typeColor = frame.type === "RX" ? "#00AA00" : "#0000AA";
+					const logEntry = document.createElement("div");
+					logEntry.style.marginBottom = "8px";
+					logEntry.style.borderLeft = `3px solid ${typeColor}`;
+					logEntry.style.paddingLeft = "8px";
+					
+					const commandNames = {
+    '30': 'READ_ENCODER_MULTI_TURN',
+    '34': 'READ_IO_STATUS',
+    '40': 'READ_VERSION',
+    '42': 'READ_USER_ID',
+    '47': 'READ_ALL_PARAMS',
+    '48': 'READ_STATUS',
+    '80': 'CALIBRATE_ENCODER',
+    '82': 'SET_WORK_MODE',
+    '83': 'SET_WORK_CURRENT',
+    '84': 'SET_SUBDIVISIONS',
+    '87': 'AUTOMATIC_SCREEN_OFF',
+    '9B': 'SET_HOLD_CURRENT',
+    '89': 'SET_MICROSTEP_INTERP',
+    '8A': 'SET_BAUDRATE',
+    '8B': 'SET_SLAVE_ADDRESS',
+    '8C': 'SET_RESPONSE_METHOD',
+    '8D': 'SET_GROUP_ADDRESS',
+    '8E': 'SET_MODBUS_MODE',
+    '8F': 'SET_BUTTON_LOCK',
+    '90': 'SET_LIMIT_TRIGGER_LEVEL',
+    '91': 'GO_HOME',
+    '92': 'RESTORE_DEFAULTS',
+    '94': 'SET_HOME_PARAMS',
+    '95': 'SET_POSITION_THRESHOLD',
+    '98': 'SET_HEARTBEAT_TIME',
+    '9F': 'SET_PORT_MODE',
+    '9E': 'SET_LIMIT_REMAP',
+    '9A': 'SINGLE_ZERO_MODE',
+    '46': 'WRITE_ALL_PARAMS',
+    '50': 'IAP_CONTROL',
+    'F6': 'SPEED_MODE_RUN',
+    'F7': 'EMERGENCY_STOP',
+    'FD': 'POSITION_MODE',
+    'FC': 'LONG_FRAME'
+};
+
+const decodePayload = (cmd, payloadBytes, isResponse) => {
+  // return human readable interpretation for known commands or raw data
+  // if isResponse==true, interpret result/status semantics where appropriate
+  switch (cmd) {
+    case '30': // READ_ENCODER_MULTI_TURN (no payload)
+      return payloadBytes.length ? `data=${payloadBytes.join(' ')}` : '';
+    case '34': // READ_IO_STATUS
+      return payloadBytes.length ? `status=0x${payloadBytes[0].toString(16)}` : '';
+    case '40': // READ_VERSION
+      return payloadBytes.length ? payloadBytes.map(b=>String.fromCharCode(b)).join('') : '';
+    case '42': // READ_USER_ID
+      return payloadBytes.length ? payloadBytes.map(b=>String.fromCharCode(b)).join('') : '';
+    case '47': // READ_ALL_PARAMS
+      return `raw=${payloadBytes.join(' ')}`;
+    case '48': // READ_STATUS
+      return `raw=${payloadBytes.join(' ')}`;
+    case '80': // CALIBRATE_ENCODER
+      return payloadBytes.length ? `mode=${payloadBytes[0]}` : '';
+    case '82': // SET_WORK_MODE (TX: mode value, RX: status)
+      if (isResponse) {
+        if (payloadBytes.length >= 1) return payloadBytes[0] === 1 ? 'Set success' : 'Set fail';
+        return '';
+      }
+      return `mode=${payloadBytes[0]}`;
+    case '83': // SET_WORK_CURRENT
+      if (isResponse) return payloadBytes.length ? `status=0x${payloadBytes[0].toString(16)}` : '';
+      return `current=${(payloadBytes[0]<<8)|payloadBytes[1]}`;
+    case '84': // SET_SUBDIVISIONS
+      return `subdivisions=${payloadBytes[0]}`;
+    case '87': // AUTOMATIC_SCREEN_OFF
+      return `off=${payloadBytes[0]}`;
+    case '9B': // SET_HOLD_CURRENT
+      return `hold_current=${payloadBytes[0]}`;
+    case '89': // SET_MICROSTEP_INTERP
+      return `interp=${payloadBytes[0]}`;
+    case '8A': // SET_BAUDRATE
+      return `baud=${payloadBytes[0]}`;
+    case '8B': // SET_SLAVE_ADDRESS
+      return `addr=${payloadBytes[0]}`;
+    case '8C': // SET_RESPONSE_METHOD
+      return `method=${payloadBytes[0]}`;
+    case '8D': // SET_GROUP_ADDRESS
+      return `group=${payloadBytes[0]}`;
+    case '8E': // SET_MODBUS_MODE
+      return `modbus=${payloadBytes[0]}`;
+    case '8F': // SET_BUTTON_LOCK
+      return `lock=${payloadBytes[0]}`;
+    case '90': // SET_LIMIT_TRIGGER_LEVEL
+      return `level=${payloadBytes[0]}`;
+    case '91': // GO_HOME
+      return '';
+    case '92': // RESTORE_DEFAULTS
+      return '';
+    case '94': // SET_HOME_PARAMS
+      return `params=${payloadBytes.join(' ')}`;
+    case '95': // SET_POSITION_THRESHOLD
+      return `threshold=${payloadBytes[0]}`;
+    case '98': // SET_HEARTBEAT_TIME
+      return `heartbeat=${payloadBytes[0]}`;
+    case '9F': // SET_PORT_MODE
+      return `portmode=${payloadBytes[0]}`;
+    case '9E': // SET_LIMIT_REMAP
+      return `remap=${payloadBytes[0]}`;
+    case '9A': // SINGLE_ZERO_MODE
+      return `zero_mode=${payloadBytes[0]}`;
+    case '46': // WRITE_ALL_PARAMS
+      return `raw=${payloadBytes.join(' ')}`;
+    case '50': // IAP_CONTROL
+      return `control=${payloadBytes[0]}`;
+    case 'F6': // SPEED_MODE_RUN
+      if (payloadBytes.length >= 7) {
+        const speed = ((payloadBytes[0]&0x0F)<<8)|payloadBytes[1];
+        const dir = (payloadBytes[0]&0xF0)?'rev':'fwd';
+        const accel = payloadBytes[2];
+        const pulses = (payloadBytes[3]<<24)|(payloadBytes[4]<<16)|(payloadBytes[5]<<8)|payloadBytes[6];
+        return `dir=${dir},speed=${speed},accel=${accel},pulses=${pulses}`;
+      }
+      break;
+    case 'F7': // EMERGENCY_STOP
+      return '';
+    case 'FD': // POSITION_MODE
+      return `raw=${payloadBytes.join(' ')}`;
+    case 'FC': // LONG_FRAME
+      return `raw=${payloadBytes.join(' ')}`;
+    default:
+      // generic fallback
+      return payloadBytes.length ? `raw=${payloadBytes.join(' ')}` : '';
+  }
+  return '';
+};
+
+const parseFrame = (frameData, frameType) => {
+    const bytes = frameData.trim().split(" ").filter(b => b.length > 0);
+    let parsed = "";
+    if (bytes.length >= 3) {
+        const hdr = bytes[0];
+        const addr = bytes[1];
+        const cmd = bytes[2];
+        const cmdName = commandNames[cmd] || 'UNKNOWN';
+        parsed = `[Header:${hdr}] [Addr:${addr}] [Cmd:${cmd} (${cmdName})]`;
+        const payload = bytes.slice(3, -1);
+        if (payload.length > 0) {
+            parsed += ` [Payload: ${payload.join(" ")}]`;
+      const isResponse = (typeof frameType !== 'undefined') ? (frameType === 'RX') : false;
+      const decoded = decodePayload(cmd, payload.map(b => parseInt(b,16)), isResponse);
+            if (decoded) {
+                parsed += ` (=> ${decoded})`;
+            }
+        }
+        parsed += ` [CRC:${bytes[bytes.length - 1]}]`;
+    }
+    return parsed || frameData;
+};
+					
+					logEntry.innerHTML = `
+						<strong style="color: ${typeColor};">${frame.type}</strong> 
+						<span style="color: #666;">[${frame.timestamp}ms]</span> 
+						<span style="color: #999;">(${frame.length} bytes)</span><br>
+						<span style="color: #333;">Raw: ${frame.data}</span><br>
+                    <span style="color: #666; font-style: italic;">Parsed: ${parseFrame(frame.data, frame.type)}</span>
+					`;
+					logDiv.appendChild(logEntry);
+				});
+			})
+			.catch(err => {
+				console.error("Error loading serial log:", err);
+				document.getElementById("serial_log_content").innerHTML = "<p style='color: red;'>Error loading log</p>";
+			});
+	}
+
+	function clearSerialLog() {
+		document.getElementById("serial_log_content").innerHTML = "";
+	}
+
+		function loadCalibration() {
+			fetch("/getcalibration")
+				.then(r => r.json())
+				.then(d => {
+					calibration1.value = d.calibration1;
+					calibration2.value = d.calibration2;
+					calibration3.value = d.calibration3;
+				});
+		}
+
+		function updateCalibrationData() {
+			document.querySelector(".submit_calibration_btn")
+				.addEventListener("click", () => {
+					fetch('/setcalibrationdata', {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify(
+							{
+								ch1: Number(calibration1.value),
+								ch2: Number(calibration2.value),
+								ch3: Number(calibration3.value)
+							}
+						)
+					});
+				});
+		}
+
+		function createDoseJson(btn) {
+
+			const doseCount = 12;  // match NUM_DOSE_SETTINGS
+			const days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+
+			let json_scheduling = {
+				channel: Number(btn),
+				dose: []
+			}
+
+			for (let i = 0; i < doseCount; i++) {
+				json_scheduling.dose.push({})
+
+				const time = document.getElementById(`time${i}`).value;
+				if (time) {
+					const [hour, minute] = time.split(':').map(Number);
+					json_scheduling.dose[i].minute = minute;
+					json_scheduling.dose[i].hour = hour;
+				} else {
+					json_scheduling.dose[i].minute = 0xFF;
+					json_scheduling.dose[i].hour = 0xFF;
+				}
+				json_scheduling.dose[i].volume_u_l = Number(document.getElementById(`volume${i}`).value);
+
+				for (const day of days) {
+					json_scheduling.dose[i][day] = document.getElementById(`${day}${i}`).checked;
+				}
+			}
+			return json_scheduling
+		}
+
+		function updateSchedulingData() {
+			document.querySelector(".submit_scheduling_btn")
+				.addEventListener("click", () => {
+					fetch('/setchannelschedulingdata', {
+						method: 'POST',
+						headers: { 'Content-Type': 'application/json' },
+						body: JSON.stringify(
+							createDoseJson(
+								document.querySelector('input[name="channel"]:checked').value
+							)
+						)
+					});
+				});
+		}
+
+		async function getDoseSchedulingTime(channelID) {
+			const res = await fetch("/getdosescheduling", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ channel: channelID })
+			});
+
+			if (!res.ok) return;
+
+			const data = await res.json();
+			const days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+
+			for (let i = 0; i < data.length; i++) {
+				const row = data[i];
+
+				for (const day of days) {
+					document.getElementById(`${day}${i}`).checked = row[day];
+				}
+
+				if (row.minute < 60 && row.hour < 24) {
+					document.getElementById(`time${i}`).value = `${String(row.hour).padStart(2, '0')}:${String(row.minute).padStart(2, '0')}`;
+				} else {
+					document.getElementById(`time${i}`).value = "";
+				}
+				document.getElementById(`volume${i}`).value = row.volume_u_l;
+			}
+		}
+
+		function initFlushButtons() {
+			document.querySelectorAll(".flush-btn").forEach(btn => {
+				btn.addEventListener("click", () => {
+					const active = btn.classList.toggle("active");
+					btn.textContent = `Flush ${btn.dataset.id}: ${active ? "On" : "Off"}`;
+					fetch('/flush', {
+						method: 'POST',
+						headers: {
+							'Content-Type': 'application/json'
+						},
+						body: JSON.stringify({
+							channel: Number(btn.dataset.id),
+							state: active
+						})
+					});
+				});
+			});
+		}
+
+		function sendBackToBottle() {
+			var xhr = new XMLHttpRequest();
+			xhr.open("POST", `/back2bottle`, true);
+			xhr.send();
+		}
+
+		function sendSingleShot() {
+			const channel = document.querySelector('input[name="single_shot_channel"]:checked').value;
+			const volume = document.getElementById("single_shot_volume").value;
+			
+			if (!volume || volume <= 0) {
+				alert('Bitte geben Sie ein gültiges Volumen ein');
+				return;
+			}
+
+			fetch("/singleshot", {
+				method: "POST",
+				headers: { "Content-Type": "application/x-www-form-urlencoded" },
+				body: `channel=${channel}&volume=${volume}`
+			})
+				.then(res => res.text())
+				.then(txt => console.log(txt))
+				.catch(err => console.error(err));
+		}
+
+		function calibrate_servo_driver(channel) {
+			fetch("/calibrate_servo_driver", {
+				method: "POST",
+				headers: { "Content-Type": "application/x-www-form-urlencoded" },
+				body: `channel=${channel}`
+			})
+				.then(res => res.text())
+				.then(txt => console.log(`Treiber ${channel} kalibriert:`, txt))
+				.catch(err => console.error(`Fehler bei Treiber ${channel}:`, err));
+		}
+	</script>
+
+</body>
+
+</html>
+)rawliteral";
+
+// NVM Handling
+const int EEPROM_SIZE = 1024;
+const int START_WIFI_SSID_ADDRESS = sizeof(struct ChannelData) * NUM_CHANNELS;
+const int START_WIFI_PASSWORD_ADDRESS = START_WIFI_SSID_ADDRESS + 32;
+
+RTC_DS3231 rtc;
+const char* ntpServer = "pool.ntp.org";
+const long gmtOffset_sec = 3600;      // adjust for your timezone
+const int daylightOffset_sec = 3600;  // DST offset
+
 
 // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
 const int SUNDAY = 0;
@@ -77,425 +877,28 @@ const int THURSDAY = 4;
 const int FRIDAY = 5;
 const int SATURDAY = 6;
 
-struct pinConfig {
-  uint8_t pinEnable;
-  uint8_t pinDir;
-  uint8_t pinStep;
-};
-
-struct pinConfig hwConfig[NUM_CHANNELS];
-const uint32_t STEPS_PER_REVOLUTION = 6400;
-
-const int MODE_SCHEDULER = 1;
-const int MODE_CALIBRATION = 2;
-const int MODE_FLUSH = 3;
-
-const int FLUSH_TIME = 60000;
 const long interval = 60000;
 
-bool restartRequest;
-bool restartProhibited;  // Veto from
-
-volatile uint8_t mode = MODE_SCHEDULER;
-volatile uint8_t channel = 255;  // off
-
-const char index_html[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ESP32 Control Panel</title>
-    <style>
-            body { font-family: Arial, sans-serif; }
-        .tab { overflow: hidden; border: 1px solid #ccc; background-color: #f1f1f1; }
-        .tab button { background-color: inherit; float: left; border: none; outline: none; cursor: pointer; padding: 14px 16px; transition: 0.3s; font-size: 17px; }
-        .tab button:hover { background-color: #ddd; }
-        .tab button.active { background-color: #ccc; }
-        .tabcontent { display: none; padding: 6px 12px; border: 1px solid #ccc; border-top: none; }
-        .flush-btn {
-    padding: 10px 20px;
-    margin: 5px;
-    font-size: 16px;
-    background-color: #f44336; /* Red for off state */
-    color: white;
-    border: none;
-    border-radius: 5px;
-    cursor: pointer;
-}
-
-.flush-btn.active {
-    background-color: #4CAF50; /* Green for on state */
-}
-        .calibration-btn {
-            padding: 10px 20px;
-            margin: 5px;
-            font-size: 16px;
-            background-color: #f44336; /* Red for off state */
-            color: white;
-            border: none;
-            border-radius: 5px;
-            cursor: pointer;
-        }
-    </style>
-</head>
-<body>
-<div class="tab">
-  <button class="tablinks" onclick="openTab(event, 'Status')">Status</button>
-  <button class="tablinks" onclick="openTab(event, 'Scheduling')">Scheduling</button>
-  <button class="tablinks" onclick="openTab(event, 'Calibration')">Calibration</button>
-  <button class="tablinks" onclick="openTab(event, 'Flush')">Flush</button>
-  <button class="tablinks" onclick="openTab(event, 'WiFi')">WiFi Settings</button>
-  <button class="tablinks" onclick="openTab(event, 'Update')">Update</button>
-</div>
-<div id="Status" class="tabcontent">
-  <h3>Status</h3>
-    <a id="lastDoseTimeChannel1"></a><br>
-    <a id="lastDoseTimeChannel2"></a><br>
-    <a id="lastDoseTimeChannel3"></a><br>
-</div>
-<div id="Scheduling" class="tabcontent">
-  <h3>Scheduling</h3>
-    <h3>Channel</h3>
-    <form id="formChannel" action="setchannelschedulingdata">  
-    <ul>
-        <li>
-            <input type="radio" value="1" name="channel" id="1" onclick="getDoseSchedulingTime(1);" checked="checked"/>
-            <label for="1">Channel 1</label>
-        </li>        
-        <li>
-            <input type="radio" value="2" name="channel" id="2" onclick="getDoseSchedulingTime(2);"/>
-            <label for="2">Channel 2</label>
-        </li>    
-        <li>
-            <input type="radio" value="3" name="channel" id="3" onclick="getDoseSchedulingTime(3);"/>
-            <label for="3">Channel 3</label>
-        </li>      
-      </ul>
-        <table>
-              <tr>
-                <th class="day">Mon</th>
-                <th class="day">Tue</th>
-                <th class="day">Wed</th>
-                <th class="day">Thu</th>
-                <th class="day">Fri</th>
-                <th class="day">Sat</th>
-                <th class="day">Sun</th>
-                <th class="time">Time</th>
-                <th class="time">Volume</th>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday0" name="monday0"></td>
-                <td class="day"><input type="checkbox" id="tuesday0" name="tuesday0"></td>
-                <td class="day"><input type="checkbox" id="wednesday0" name="wednesday0"></td>
-                <td class="day"><input type="checkbox" id="thursday0" name="thursday0"></td>
-                <td class="day"><input type="checkbox" id="friday0" name="friday0"></td>
-                <td class="day"><input type="checkbox" id="saturday0" name="saturday0"></td>
-                <td class="day"><input type="checkbox" id="sunday0" name="sunday0"></td>
-                <td class="time"><input type="time" name="time0" id="time0" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume0" id="volume0" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday1" name="monday1"></td>
-                <td class="day"><input type="checkbox" id="tuesday1" name="tuesday1"></td>
-                <td class="day"><input type="checkbox" id="wednesday1" name="wednesday1"></td>
-                <td class="day"><input type="checkbox" id="thursday1" name="thursday1"></td>
-                <td class="day"><input type="checkbox" id="friday1" name="friday1"></td>
-                <td class="day"><input type="checkbox" id="saturday1" name="saturday1"></td>
-                <td class="day"><input type="checkbox" id="sunday1" name="sunday1"></td>
-                <td class="time"><input type="time" name="time1" id="time1" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume1" id="volume1" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday2" name="monday2"></td>
-                <td class="day"><input type="checkbox" id="tuesday2" name="tuesday2"></td>
-                <td class="day"><input type="checkbox" id="wednesday2" name="wednesday2"></td>
-                <td class="day"><input type="checkbox" id="thursday2" name="thursday2"></td>
-                <td class="day"><input type="checkbox" id="friday2" name="friday2"></td>
-                <td class="day"><input type="checkbox" id="saturday2" name="saturday2"></td>
-                <td class="day"><input type="checkbox" id="sunday2" name="sunday2"></td>
-                <td class="time"><input type="time" name="time2" id="time2" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume2" id="volume2" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday3" name="monday3"></td>
-                <td class="day"><input type="checkbox" id="tuesday3" name="tuesday3"></td>
-                <td class="day"><input type="checkbox" id="wednesday3" name="wednesday3"></td>
-                <td class="day"><input type="checkbox" id="thursday3" name="thursday3"></td>
-                <td class="day"><input type="checkbox" id="friday3" name="friday3"></td>
-                <td class="day"><input type="checkbox" id="saturday3" name="saturday3"></td>
-                <td class="day"><input type="checkbox" id="sunday3" name="sunday3"></td>
-                <td class="time"><input type="time" name="time3" id="time3" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume3" id="volume3" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday4" name="monday4"></td>
-                <td class="day"><input type="checkbox" id="tuesday4" name="tuesday4"></td>
-                <td class="day"><input type="checkbox" id="wednesday4" name="wednesday4"></td>
-                <td class="day"><input type="checkbox" id="thursday4" name="thursday4"></td>
-                <td class="day"><input type="checkbox" id="friday4" name="friday4"></td>
-                <td class="day"><input type="checkbox" id="saturday4" name="saturday4"></td>
-                <td class="day"><input type="checkbox" id="sunday4" name="sunday4"></td>
-                <td class="time"><input type="time" name="time4" id="time4" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume4" id="volume4" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday5" name="monday5"></td>
-                <td class="day"><input type="checkbox" id="tuesday5" name="tuesday5"></td>
-                <td class="day"><input type="checkbox" id="wednesday5" name="wednesday5"></td>
-                <td class="day"><input type="checkbox" id="thursday5" name="thursday5"></td>
-                <td class="day"><input type="checkbox" id="friday5" name="friday5"></td>
-                <td class="day"><input type="checkbox" id="saturday5" name="saturday5"></td>
-                <td class="day"><input type="checkbox" id="sunday5" name="sunday5"></td>
-                <td class="time"><input type="time" name="time5" id="time5" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume5" id="volume5" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday6" name="monday6"></td>
-                <td class="day"><input type="checkbox" id="tuesday6" name="tuesday6"></td>
-                <td class="day"><input type="checkbox" id="wednesday6" name="wednesday6"></td>
-                <td class="day"><input type="checkbox" id="thursday6" name="thursday6"></td>
-                <td class="day"><input type="checkbox" id="friday6" name="friday6"></td>
-                <td class="day"><input type="checkbox" id="saturday6" name="saturday6"></td>
-                <td class="day"><input type="checkbox" id="sunday6" name="sunday6"></td>
-                <td class="time"><input type="time" name="time6" id="time6" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume6" id="volume6" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday7" name="monday7"></td>
-                <td class="day"><input type="checkbox" id="tuesday7" name="tuesday7"></td>
-                <td class="day"><input type="checkbox" id="wednesday7" name="wednesday7"></td>
-                <td class="day"><input type="checkbox" id="thursday7" name="thursday7"></td>
-                <td class="day"><input type="checkbox" id="friday7" name="friday7"></td>
-                <td class="day"><input type="checkbox" id="saturday7" name="saturday7"></td>
-                <td class="day"><input type="checkbox" id="sunday7" name="sunday7"></td>
-                <td class="time"><input type="time" name="time7" id="time7" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume7" id="volume7" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday8" name="monday8"></td>
-                <td class="day"><input type="checkbox" id="tuesday8" name="tuesday8"></td>
-                <td class="day"><input type="checkbox" id="wednesday8" name="wednesday8"></td>
-                <td class="day"><input type="checkbox" id="thursday8" name="thursday8"></td>
-                <td class="day"><input type="checkbox" id="friday8" name="friday8"></td>
-                <td class="day"><input type="checkbox" id="saturday8" name="saturday8"></td>
-                <td class="day"><input type="checkbox" id="sunday8" name="sunday8"></td>
-                <td class="time"><input type="time" name="time8" id="time8" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume8" id="volume8" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday9" name="monday9"></td>
-                <td class="day"><input type="checkbox" id="tuesday9" name="tuesday9"></td>
-                <td class="day"><input type="checkbox" id="wednesday9" name="wednesday9"></td>
-                <td class="day"><input type="checkbox" id="thursday9" name="thursday9"></td>
-                <td class="day"><input type="checkbox" id="friday9" name="friday9"></td>
-                <td class="day"><input type="checkbox" id="saturday9" name="saturday9"></td>
-                <td class="day"><input type="checkbox" id="sunday9" name="sunday9"></td>
-                <td class="time"><input type="time" name="time9" id="time9" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume9" id="volume9" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday10" name="monday10"></td>
-                <td class="day"><input type="checkbox" id="tuesday10" name="tuesday10"></td>
-                <td class="day"><input type="checkbox" id="wednesday10" name="wednesday10"></td>
-                <td class="day"><input type="checkbox" id="thursday10" name="thursday10"></td>
-                <td class="day"><input type="checkbox" id="friday10" name="friday10"></td>
-                <td class="day"><input type="checkbox" id="saturday10" name="saturday10"></td>
-                <td class="day"><input type="checkbox" id="sunday10" name="sunday10"></td>
-                <td class="time"><input type="time" name="time10" id="time10" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume10" id="volume10" min="0"></td>
-            </tr>
-            <tr>
-                <td class="day"><input type="checkbox" id="monday11" name="monday11"></td>
-                <td class="day"><input type="checkbox" id="tuesday11" name="tuesday11"></td>
-                <td class="day"><input type="checkbox" id="wednesday11" name="wednesday11"></td>
-                <td class="day"><input type="checkbox" id="thursday11" name="thursday11"></td>
-                <td class="day"><input type="checkbox" id="friday11" name="friday11"></td>
-                <td class="day"><input type="checkbox" id="saturday11" name="saturday11"></td>
-                <td class="day"><input type="checkbox" id="sunday11" name="sunday11"></td>
-                <td class="time"><input type="time" name="time11" id="time11" min="00:00" max="23:59"></td>
-                <td class="time"><input type="number" name="volume11" id="volume11" min="0"></td>
-            </tr>
-        </table>
-        <button type="submit">Submit Schedule</button>
-    </form>
-</div>
-<div id="Calibration" class="tabcontent">
-  <h3>Calibration</h3>
-  <form action="calibration">
-      <input type="number" id="CalibrationDataChannel1" name="CalibrationDataChannel1" min="0"><br>
-      <input type="number" id="CalibrationDataChannel2"  name="CalibrationDataChannel2" min="0"><br>
-      <input type="number" id="CalibrationDataChannel3"  name="CalibrationDataChannel3" min="0"><br>
-      <button type="submit">Submit Calibration</button>
-    </form>
-</div>
-<div id="Flush" class="tabcontent">
-    <h3>Flush</h3>
-    <button class="flush-btn" onclick="toggleButton(1)">Flush 1: Off</button>
-    <button class="flush-btn" onclick="toggleButton(2)">Flush 2: Off</button>
-    <button class="flush-btn" onclick="toggleButton(3)">Flush 3: Off</button>
-</div>
-<div id="WiFi" class="tabcontent">
-    <h3>WiFi Settings</h3>
-    <form action="/setWiFi" method="POST">
-        <label for="ssid">SSID:</label>
-        <input type="text" id="ssid" name="ssid" required>
-        <label for="password">Password:</label>
-        <input type="password" id="password" name="password" required>
-        <button type="submit">Connect</button>
-    </form>
-</div>
-<div id="Update" class="tabcontent">
-<script src='https://ajax.googleapis.com/ajax/libs/jquery/3.2.1/jquery.min.js'></script>
-<form method='POST' action='#' enctype='multipart/form-data' id='upload_form'>
-   <input type='file' name='update'>
-        <input type='submit' value='Update'>
-    </form>
- <div id='prg'>progress: 0%</div>
-</div>
-<script>
-window.onload=function(){
-  getLastDoseTime();
-  getCalibrationData();
-}
-
-function getLastDoseTime(){
-    let xhr = new XMLHttpRequest();
-    xhr.open("GET", "/lastdosetime");
-    xhr.onreadystatechange = function() {
-        if (this.readyState === XMLHttpRequest.DONE && this.status === 200) {
-            let myObj = JSON.parse(this.responseText);
-            console.log(myObj);
-            document.getElementById("lastDoseTimeChannel1").innerHTML = "Channel 1: " + myObj.lastDoseTimeChannel1;
-            document.getElementById("lastDoseTimeChannel2").innerHTML = "Channel 2: " + myObj.lastDoseTimeChannel2;
-            document.getElementById("lastDoseTimeChannel3").innerHTML = "Channel 3: " + myObj.lastDoseTimeChannel3;
-        }
-    };
-    xhr.open("GET", "/lastdosetime", true);
-    xhr.send();
-}
-
-function getCalibrationData(){
-    let xhr = new XMLHttpRequest();
-    xhr.open("GET", "/getcalibration");
-    xhr.onreadystatechange = function() {
-        if (this.readyState === XMLHttpRequest.DONE && this.status === 200) {
-            let myObj = JSON.parse(this.responseText);
-            console.log(myObj);
-            document.getElementById("CalibrationDataChannel1").value = myObj.calibration1;
-            document.getElementById("CalibrationDataChannel2").value = myObj.calibration2;
-            document.getElementById("CalibrationDataChannel3").value = myObj.calibration3;
-        }
-    };
-    xhr.open("GET", "/getcalibration", true);
-    xhr.send();
-}
-
-function getDoseSchedulingTime(channelID){
-    let xhr = new XMLHttpRequest();
-    xhr.open("GET", "/getdosescheduling?channel=" + channelID);
-    xhr.onreadystatechange = function() {
-        if (this.readyState === XMLHttpRequest.DONE && this.status === 200) {
-            let myObj = JSON.parse(this.responseText);
-            console.log(myObj);
-
-            for (let idxScheduling = 0; idxScheduling < 12; idxScheduling++) {
-              document.getElementById("monday" + idxScheduling).checked = myObj[idxScheduling].monday;
-              document.getElementById("tuesday" + idxScheduling).checked = myObj[idxScheduling].tuesday;
-              document.getElementById("wednesday" + idxScheduling).checked = myObj[idxScheduling].wednesday;
-              document.getElementById("thursday" + idxScheduling).checked = myObj[idxScheduling].thursday;
-              document.getElementById("friday" + idxScheduling).checked = myObj[idxScheduling].friday;
-              document.getElementById("saturday" + idxScheduling).checked = myObj[idxScheduling].saturday;
-              document.getElementById("sunday" + idxScheduling).checked = myObj[idxScheduling].sunday;
-              document.getElementById("time" + idxScheduling).value = myObj[idxScheduling].time;
-              document.getElementById("volume" + idxScheduling).value = myObj[idxScheduling].volume;
-            }
-
-        }
-    };
-    xhr.send();
-}
-
-function openTab(evt, tabName) {
-  let i, tabcontent, tablinks;
-  tabcontent = document.getElementsByClassName("tabcontent");
-  for (i = 0; i < tabcontent.length; i++) {
-    tabcontent[i].style.display = "none";
-  }
-  tablinks = document.getElementsByClassName("tablinks");
-  for (i = 0; i < tablinks.length; i++) {
-    tablinks[i].className = tablinks[i].className.replace(" active", "");
-  }
-  document.getElementById(tabName).style.display = "block";
-  evt.currentTarget.className += " active";
-}
-document.addEventListener("DOMContentLoaded", function() {
-  document.getElementsByClassName("tablinks")[0].click();
-});
-
-function toggleButton(buttonId) {
-    const buttons = document.querySelectorAll('.flush-btn');
-    buttons.forEach((btn, index) => {
-        if (index === buttonId - 1) { // Button IDs are 1-based index
-            if (btn.classList.contains('active')) {
-                btn.classList.remove('active');
-                btn.textContent = `Flush ${buttonId}: Off`;
-                sendFlushState(buttonId, 'on'); // Send state 'off' to ESP32
-            } else {
-                btn.classList.add('active');
-                btn.textContent = `Flush ${buttonId}: On`;
-                sendFlushState(buttonId, 'off'); // Send state 'on' to ESP32
-            }
-        } else {
-            btn.classList.remove('active');
-            btn.textContent = `Flush ${index + 1}: Off`;
-        }
-    });
-}
-
-function calibrationButton(buttonId) {
-    const buttons = document.querySelectorAll('.calibration-btn');
-    buttons.forEach((btn, index) => {
-        if (index === buttonId - 1) { // Button IDs are 1-based index
-            if (btn.classList.contains('active')) {
-                btn.classList.remove('active');
-                btn.textContent = `Flush ${buttonId}: Off`;
-                sendFlushState(buttonId, 'on'); // Send state 'off' to ESP32
-            } else {
-                btn.classList.add('active');
-                btn.textContent = `Flush ${buttonId}: On`;
-                sendFlushState(buttonId, 'off'); // Send state 'on' to ESP32
-            }
-        } else {
-            btn.classList.remove('active');
-            btn.textContent = `Flush ${index + 1}: Off`;
-        }
-    });
-}
-
-function sendFlushState(buttonId, state) {
-    var xhr = new XMLHttpRequest();
-    xhr.open("GET", `/flush?button=${buttonId}&state=${state}`, true);
-    xhr.send();
-}
-</script>
-</body>
-</html>
-)rawliteral";
-
-
 void load_eeprom_data() {
-
-  Serial.println("Read EEPROM ");
-  // TODO check if valid data are there
+  Serial.println("Read EEPROM");
   uint8_t* ptrDosingData = (uint8_t*)&dosingData;
   for (uint16_t address = 0; address < NUM_CHANNELS * sizeof(struct ChannelData); address++) {
     ptrDosingData[address] = EEPROM.read(address);
+  }
+
+  // Validate all channels and report status
+  for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++) {
+    if (is_channel_valid(ch)) {
+      Serial.printf("Channel %d: VALID\n", ch);
+    } else {
+      Serial.printf("Channel %d: INVALID - data may be corrupted\n", ch);
+    }
   }
 }
 
 void write_eeprom_data() {
   Serial.println("Write EEPROM");
+
   uint8_t* ptrDosingData = (uint8_t*)&dosingData;
   for (uint16_t address = 0; address < NUM_CHANNELS * sizeof(struct ChannelData); address++) {
     EEPROM.write(address, ptrDosingData[address]);
@@ -553,8 +956,8 @@ String getLastDoseTime() {
   for (uint8_t idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
 
     //Updated now.day to now.date
-    sprintf(buf1, "%02d:%02d:%02d %02d/%02d/%04d", dosingData[idxChannel].lastDoseTime.tm_hour, dosingData[idxChannel].lastDoseTime.tm_min, dosingData[idxChannel].lastDoseTime.tm_sec, dosingData[idxChannel].lastDoseTime.tm_mday, dosingData[idxChannel].lastDoseTime.tm_mon + 1, dosingData[idxChannel].lastDoseTime.tm_year + 1900);
-    status["lastDoseTimeChannel" + String(idxChannel + 1)] = buf1;
+    snprintf(buf1, 20, "%02d:%02d:%02d %02d/%02d/%04d", dosingData[idxChannel].lastDoseTime.tm_hour, dosingData[idxChannel].lastDoseTime.tm_min, dosingData[idxChannel].lastDoseTime.tm_sec, dosingData[idxChannel].lastDoseTime.tm_mday, dosingData[idxChannel].lastDoseTime.tm_mon + 1, dosingData[idxChannel].lastDoseTime.tm_year + 1900);
+    status["last_dose_time_channel" + String(idxChannel + 1)] = buf1;
   }
   return JSON.stringify(status);
 }
@@ -565,18 +968,17 @@ String getSchedulerData(uint8_t requestedChannel) {
   JSONVar schedulerData;
   char timebuf[5];
 
-  for (uint8_t idxScheduling = 0; idxScheduling < NUM_DOSE_SETTINGS; idxScheduling++) {
-    schedulerData[idxScheduling]["monday"] = dosingData[requestedChannel].dose[idxScheduling] >> 11 & 0x1;
-    schedulerData[idxScheduling]["tuesday"] = dosingData[requestedChannel].dose[idxScheduling] >> 12 & 0x1;
-    schedulerData[idxScheduling]["wednesday"] = dosingData[requestedChannel].dose[idxScheduling] >> 13 & 0x1;
-    schedulerData[idxScheduling]["thursday"] = dosingData[requestedChannel].dose[idxScheduling] >> 14 & 0x1;
-    schedulerData[idxScheduling]["friday"] = dosingData[requestedChannel].dose[idxScheduling] >> 15 & 0x1;
-    schedulerData[idxScheduling]["saturday"] = dosingData[requestedChannel].dose[idxScheduling] >> 16 & 0x1;
-    schedulerData[idxScheduling]["sunday"] = dosingData[requestedChannel].dose[idxScheduling] >> 17 & 0x1;
-
-    sprintf(timebuf, "%02d:%02d", dosingData[requestedChannel].dose[idxScheduling] >> 6 & 0x1F, dosingData[requestedChannel].dose[idxScheduling] & 0x3F);
-    schedulerData[idxScheduling]["time"] = timebuf;
-    schedulerData[idxScheduling]["volume"] = dosingData[requestedChannel].dose[idxScheduling] >> 18;
+  for (uint8_t i = 0; i < NUM_DOSE_SETTINGS; i++) {
+    schedulerData[i]["monday"] = dosingData[requestedChannel].dose[i].monday;
+    schedulerData[i]["tuesday"] = dosingData[requestedChannel].dose[i].tuesday;
+    schedulerData[i]["wednesday"] = dosingData[requestedChannel].dose[i].wednesday;
+    schedulerData[i]["thursday"] = dosingData[requestedChannel].dose[i].thursday;
+    schedulerData[i]["friday"] = dosingData[requestedChannel].dose[i].friday;
+    schedulerData[i]["saturday"] = dosingData[requestedChannel].dose[i].saturday;
+    schedulerData[i]["sunday"] = dosingData[requestedChannel].dose[i].sunday;
+    schedulerData[i]["hour"] = dosingData[requestedChannel].dose[i].hour;
+    schedulerData[i]["minute"] = dosingData[requestedChannel].dose[i].minute;
+    schedulerData[i]["volume_u_l"] = dosingData[requestedChannel].dose[i].volume_ul;
   }
 
   String jsonString = JSON.stringify(schedulerData);
@@ -596,29 +998,314 @@ String getCalibrationData() {
   return jsonString;
 }
 
+
+// ===== Checksum (8-bit sum) =====
+uint8_t checksum_8bit(const uint8_t* data, size_t len) {
+  uint8_t crc = 0x00;
+  for (size_t i = 0; i < len; i++) {
+    crc += data[i];
+  }
+  return crc;
+}
+
+// ===== CRC32 Calculation =====
+uint32_t crc32_mpeg2(const uint8_t* data, size_t len) {
+  uint32_t crc = 0xFFFFFFFF;
+  for (size_t i = 0; i < len; i++) {
+    crc ^= ((uint32_t)data[i]) << 24;
+    for (int j = 0; j < 8; j++) {
+      crc = (crc << 1) ^ ((crc & 0x80000000) ? 0x04C11DB7 : 0);
+    }
+  }
+  return crc & 0xFFFFFFFF;
+}
+
+// ===== Channel Data Checksum =====
+uint32_t calculate_channel_checksum(struct ChannelData* channel) {
+  // Calculate CRC32 checksum of all fields except the checksum field itself
+  uint8_t* ptr = (uint8_t*)channel;
+  size_t checksum_offset = offsetof(struct ChannelData, checksum);
+  return crc32_mpeg2(ptr, checksum_offset);
+}
+
+// Validate channel data integrity
+bool is_channel_valid(uint8_t channel_idx) {
+  if (channel_idx >= NUM_CHANNELS) return false;
+  uint32_t calculated = calculate_channel_checksum(&dosingData[channel_idx]);
+  bool valid = (dosingData[channel_idx].checksum == calculated);
+  if (!valid) {
+    Serial.printf("Channel %d checksum mismatch: stored=0x%08lX, calculated=0x%08lX\n",
+                  channel_idx, dosingData[channel_idx].checksum, calculated);
+  }
+  return valid;
+}
+
+// ===== Build frame =====
+size_t build_frame(uint8_t addr,
+                   uint8_t cmd,
+                   const uint8_t* payload,
+                   size_t payload_len,
+                   uint8_t* out_frame) {
+
+  size_t index = 0;
+  out_frame[index++] = 0xFA;
+  out_frame[index++] = addr;
+  out_frame[index++] = cmd;
+
+  for (size_t i = 0; i < payload_len; i++) {
+    out_frame[index++] = payload[i];
+  }
+
+  uint8_t crc = checksum_8bit(out_frame, index);
+  out_frame[index++] = crc;
+
+  // Buffer the frame with timestamp
+  add_frame_to_buffer(out_frame, index, false);
+
+  Serial.print("Send: ");
+  Serial.print(index);
+  Serial.print(", data: ");
+  for (size_t i = 0; i < index; i++) {
+    if (out_frame[i] < 0x10) Serial.print("0");
+    Serial.print(out_frame[i], HEX);
+    Serial.print(" ");
+  }
+  Serial.println();
+
+  return index;
+}
+
+void read_version(uint8_t channel) {
+  uint8_t frame[8];
+  size_t len = build_frame(channel,
+                           CODE_READ_VERSION,
+                           nullptr,
+                           0,
+                           frame);
+
+  Serial1.write(frame, len);
+  Serial1.flush();
+}
+
+void read_all_param(uint8_t channel){
+  uint8_t frame[8];
+  size_t len = build_frame(channel,
+                           CODE_READ_ALL_PARAMS,
+                           nullptr,
+                           0,
+                           frame);
+
+  Serial1.write(frame, len);
+  Serial1.flush();
+  
+}
+
+void screen_off(uint8_t channel) {
+  uint8_t payload[1] = { 1 };
+  uint8_t frame[5];
+  size_t len = build_frame(channel,
+                           CODE_AUTOMATIC_SCREEN_OFF,
+                           payload,
+                           1,
+                           frame);
+  Serial1.write(frame, len);
+  Serial1.flush();
+}
+
+void set_work_mode(uint8_t channel, uint8_t work_mode) {
+  uint8_t payload[1] = { work_mode };
+  uint8_t frame[5];
+  size_t len = build_frame(channel,
+                           CODE_SET_WORK_MODE,
+                           payload,
+                           1,
+                           frame);
+  Serial1.write(frame, len);
+  Serial1.flush();
+}
+
+void set_work_current(uint8_t channel, uint16_t work_current) {
+  uint8_t payload[2] = { (uint8_t)(work_current >> 8) & 0xFF, (uint8_t)work_current & 0xFF };
+  uint8_t frame[6];
+  size_t len = build_frame(channel,
+                           CODE_SET_WORK_CURRENT,
+                           payload,
+                           2,
+                           frame);
+  Serial1.write(frame, len);
+  Serial1.flush();
+}
+
+void set_holding_current(uint8_t channel) {
+  uint8_t payload[2] = { 0 };
+  uint8_t frame[6];
+  size_t len = build_frame(channel,
+                           CODE_SET_HOLD_CURRENT,
+                           payload,
+                           1,
+                           frame);
+  Serial1.write(frame, len);
+  Serial1.flush();
+}
+
+void set_subdivision(uint8_t channel, uint8_t mstep) {
+  uint8_t payload[1] = { mstep };
+  uint8_t frame[6];
+  size_t len = build_frame(channel,
+                           CODE_SET_SUBDIVISIONS,
+                           payload,
+                           1,
+                           frame);
+  Serial1.write(frame, len);
+}
+
+void calibrate_encoder(uint8_t channel) {
+  uint8_t payload[1] = { 0 };
+  uint8_t frame[5];
+  size_t len = build_frame(channel,
+                           CODE_CALIBRATE_ENCODER,
+                           payload,
+                           1,
+                           frame);
+  Serial1.write(frame, len);
+  Serial1.flush();
+}
+
+void relative_function_pulses(uint8_t channel,
+                              bool direction,
+                              uint16_t speed,
+                              uint8_t acceleration,
+                              uint32_t pulses) {
+
+  Serial.print("relative_function_pulses(");
+  Serial.print(channel);
+  Serial.print(", ");
+  Serial.print(direction);
+  Serial.print(", ");
+  Serial.print(speed);
+  Serial.print(", ");
+  Serial.print(acceleration);
+  Serial.print(", ");
+  Serial.print(pulses);
+  Serial.println(")");
+
+  uint8_t payload[7] = {
+    (uint8_t)((speed >> 8) & 0x0F) + (direction ? 0xF0 : 0x00),
+    (uint8_t)(speed & 0xFF),
+    acceleration,
+    (uint8_t)((pulses >> 24) & 0xFF),
+    (uint8_t)((pulses >> 16) & 0xFF),
+    (uint8_t)((pulses >> 8) & 0xFF),
+    (uint8_t)(pulses & 0xFF)
+  };
+
+  uint8_t frame[16];
+  size_t len = build_frame(channel,
+                           CODE_POSITION_MODE,
+                           payload,
+                           7,
+                           frame);
+  Serial1.write(frame, len);
+  Serial1.flush();
+}
+
+void emergency_stop(uint8_t channel) {
+  Serial.print("emergency_stop ");
+  Serial.println(channel);
+
+  uint8_t payload[7] = { 0, 0, 0, 0, 0, 0, 0 };
+
+  uint8_t frame[16];
+  size_t len = build_frame(channel,
+                           CODE_POSITION_MODE,
+                           payload,
+                           7,
+                           frame);
+
+  Serial1.write(frame, len);
+  Serial1.flush();
+}
+
+// read a complete response frame from Serial1 and return its length
+// the protocol uses 0xFB as the header byte, followed by address, command, any
+// payload bytes and finally a 1‑byte CRC (8‑bit sum).  there is no explicit
+// length field, so we keep reading until the CRC of all received bytes (except
+// the last) matches the last byte.  this allows variable‑length replies from
+// the SERVO42D.
+bool waitingForACK(uint8_t* outBuf, size_t& outLen, size_t maxLen = 64,
+                   unsigned long timeout_ms = 3000) {
+  bool retVal = false;
+  unsigned long start = millis();
+  uint8_t rxByte;
+  uint8_t rxBuffer[64];  // fixed maximum to avoid overflow
+  size_t rxCnt = 0;
+
+  while (true) {
+    if (Serial1.available() > 0) {
+      rxByte = Serial1.read();
+      if (rxCnt == 0) {
+        // wait for header
+        if (rxByte == 0xFB) {
+          rxBuffer[rxCnt++] = rxByte;
+        }
+      } else {
+        // already started reception
+        if (rxCnt < maxLen) {
+          rxBuffer[rxCnt++] = rxByte;
+        }
+      }
+    }
+
+    // check if we have at least header+addr+cmd+crc = 4 bytes
+    if (rxCnt >= 4) {
+      // compute checksum of all bytes except last
+      uint8_t crc = checksum_8bit(rxBuffer, rxCnt - 1);
+      if (crc == rxBuffer[rxCnt - 1]) {
+        // valid frame received
+        retVal = true;
+        break;
+      }
+      // if checksum failed and we're at maxLen we give up and reset
+      if (rxCnt >= maxLen) {
+        rxCnt = 0; // discard and look for new header
+      }
+    }
+
+    if (millis() - start > timeout_ms) {
+      // timeout
+      retVal = false;
+      outLen = 0;
+      return retVal;
+    }
+  }
+
+  // copy result to caller buffer
+  outLen = rxCnt;
+  if (outLen > 0 && outBuf != nullptr) {
+    memcpy(outBuf, rxBuffer, outLen);
+  }
+
+  // Buffer the frame with timestamp
+  add_frame_to_buffer(rxBuffer, rxCnt, true);
+
+  Serial.print("Recv: ");
+  Serial.print(outLen);
+  Serial.print(", data: ");
+  for (size_t i = 0; i < outLen; i++) {
+    if (rxBuffer[i] < 0x10) Serial.print("0");
+    Serial.print(rxBuffer[i], HEX);
+    Serial.print(" ");
+  }
+  Serial.println();
+
+  return retVal;
+}
+
 void setupHardware() {
   // set pins as output
 
-  hwConfig[0].pinEnable = 16;
-  hwConfig[0].pinDir = 17;
-  hwConfig[0].pinStep = 18;
-  hwConfig[1].pinEnable = 27;
-  hwConfig[1].pinDir = 26;
-  hwConfig[1].pinStep = 25;
-  hwConfig[2].pinEnable = 13;
-  hwConfig[2].pinDir = 12;
-  hwConfig[2].pinStep = 14;
-  for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
-
-    pinMode(hwConfig[idxChannel].pinEnable, OUTPUT);
-    pinMode(hwConfig[idxChannel].pinDir, OUTPUT);
-    pinMode(hwConfig[idxChannel].pinStep, OUTPUT);
-
-    // Turn off motor driver default
-    digitalWrite(hwConfig[idxChannel].pinEnable, HIGH);
-  }
+  Serial1.begin(SERVO_BAUD, SERIAL_8N1, 1, 2);  // UART to MKS SERVO42D (pins 44=TX, 43=RX)
 }
-
 
 void setupWifi() {
 
@@ -653,29 +1340,33 @@ void setupWifi() {
 }
 
 void setupTime() {
+  bool ntpSuccess = false;
+  bool timeout_rtc = false;
+
   Wire.begin(21, 22);
 
   if (!rtc.begin()) {
     Serial.println("Couldn't find RTC");
-    while (1);
+    timeout_rtc = true;
   }
 
- if (WiFi.status() == WL_CONNECTED) {
+  if (WiFi.status() == WL_CONNECTED) {
     configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
     struct tm timeinfo;
     if (getLocalTime(&timeinfo)) {
       Serial.println("NTP time acquired");
       ntpSuccess = true;
 
-      // Update DS3231 with NTP time
-      rtc.adjust(DateTime(
-        timeinfo.tm_year + 1900,
-        timeinfo.tm_mon + 1,
-        timeinfo.tm_mday,
-        timeinfo.tm_hour,
-        timeinfo.tm_min,
-        timeinfo.tm_sec
-      ));
+      if (!timeout_rtc) {
+        // Update DS3231 with NTP time
+        rtc.adjust(DateTime(
+          timeinfo.tm_year + 1900,
+          timeinfo.tm_mon + 1,
+          timeinfo.tm_mday,
+          timeinfo.tm_hour,
+          timeinfo.tm_min,
+          timeinfo.tm_sec));
+      }
     }
   }
 
@@ -685,11 +1376,12 @@ void setupTime() {
     DateTime now = rtc.now();
     struct tm tm;
     tm.tm_year = now.year() - 1900;
-    tm.tm_mon  = now.month() - 1;
+    tm.tm_mon = now.month() - 1;
     tm.tm_mday = now.day();
     tm.tm_hour = now.hour();
-    tm.tm_min  = now.minute();
-    tm.tm_sec  = now.second();
+    tm.tm_min = now.minute();
+    tm.tm_sec = now.second();
+    tm.tm_isdst = -1;
     time_t t = mktime(&tm);
     struct timeval now_tv = { .tv_sec = t };
     settimeofday(&now_tv, NULL);
@@ -700,6 +1392,12 @@ void MotorDriverTask(void* param) {
   Serial.println("Start MotorDriverTask");
 
   struct tm timeinfo;
+  struct tm last_checked_time;
+
+  // Initialize last_checked_time to a known value
+  memset(&last_checked_time, 0, sizeof(last_checked_time));
+  // Try to populate last_checked_time from system time
+  getLocalTime(&last_checked_time, 10000);
 
   // Handle watchdog
   esp_task_wdt_add(NULL);
@@ -711,138 +1409,113 @@ void MotorDriverTask(void* param) {
   uint8_t flushchannel = 255;
 
   char buff[20];
+  uint32_t hour = -1;
+  uint32_t minute = -1;
+  uint32_t volume = 0;
+
+  
+  uint8_t channel = 0;
+
+  for (channel = 1; channel <= 1; channel++) {
+    read_version(channel);
+    delay(500);
+    read_all_param(channel);
+    delay(500);
+    screen_off(channel);
+    delay(500);
+    // set_work_mode(idxChannel, WORK_MODE_SR_CLOSE);
+    set_work_mode(channel, WORK_MODE_SR_CLOSE);
+    delay(500);
+    set_work_current(channel, 800);
+    delay(500);
+    set_holding_current(channel);
+    delay(500);
+    set_subdivision(channel, PULSES_PER_REVOLUTION / 200);
+    delay(500);
+    calibrate_encoder(channel);
+  }
 
   for (;;) {
     currentMillis = millis();
-    switch (mode) {
-      case MODE_SCHEDULER:
-        if (getLocalTime(&timeinfo, 10000)) {
-          if (currentMillis - previousMillis >= interval) {
-            previousMillis = currentMillis;
 
-            sprintf(buff, "%02d:%02d:%02d %02d/%02d/%04d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec, timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year + 1900);
-            Serial.println(buff);
-            int dayOfWeek = timeinfo.tm_wday;
+    if (currentMillis - previousMillis >= interval) {
+      if (getLocalTime(&timeinfo, 10000)) {
+        previousMillis = currentMillis;
 
-            for (uint8_t idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
+        sprintf(buff, "%02d:%02d:%02d %02d/%02d/%04d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec, timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year + 1900);
+        Serial.println(buff);
+        int dayOfWeek = timeinfo.tm_wday;
 
-              // skip channel if checksum is wrong or channel is not calibrated yet
-              if (dosingData[idxChannel].factor == 0) continue;  // TODO checksum
-              for (uint8_t idxScheduling = 0; idxScheduling < NUM_DOSE_SETTINGS; idxScheduling++) {
-                // TODO continue if dosingData are invalid
+        time_t now_epoch = mktime(&timeinfo);
+        time_t last_epoch = mktime(&last_checked_time);
 
-                // use data as efficient as possible
-                // 15 bit volume
-                //  7 bit weekday
-                //  5 bit hour
-                //  5 bit minute
-                // decompression
-                uint8_t doseOnMonday = dosingData[idxChannel].dose[idxScheduling] >> 11 & 0x1;
-                uint8_t doseOnTuesday = dosingData[idxChannel].dose[idxScheduling] >> 12 & 0x1;
-                uint8_t doseOnWednesday = dosingData[idxChannel].dose[idxScheduling] >> 13 & 0x1;
-                uint8_t doseOnThursday = dosingData[idxChannel].dose[idxScheduling] >> 14 & 0x1;
-                uint8_t doseOnFriday = dosingData[idxChannel].dose[idxScheduling] >> 15 & 0x1;
-                uint8_t doseOnSaturday = dosingData[idxChannel].dose[idxScheduling] >> 16 & 0x1;
-                uint8_t doseOnSunday = dosingData[idxChannel].dose[idxScheduling] >> 17 & 0x1;
+        for (channel = 0; channel < NUM_CHANNELS; channel++) {
 
-                if ((dayOfWeek == SUNDAY && doseOnSunday) || (dayOfWeek == MONDAY && doseOnMonday) || (dayOfWeek == TUESDAY && doseOnTuesday) || (dayOfWeek == WEDNESDAY && doseOnWednesday) || (dayOfWeek == THURSDAY && doseOnThursday) || (dayOfWeek == FRIDAY && doseOnFriday) || (dayOfWeek == SATURDAY && doseOnSaturday)) {
-                  uint32_t hour = (uint32_t)dosingData[idxChannel].dose[idxScheduling] >> 6 & 0x1F;
-                  uint32_t minute = (uint32_t)dosingData[idxChannel].dose[idxScheduling] & 0x3F;
+          // skip channel if checksum is wrong or channel is not calibrated yet
+          if (!is_channel_valid(channel)) continue;
+          if (dosingData[channel].factor == 0) continue;
+          for (uint8_t i = 0; i < NUM_DOSE_SETTINGS; i++) {
+            // skip if dosingData are invalid (hour/minute == 0xFF)
+            bool doseOnMonday = dosingData[channel].dose[i].monday;
+            bool doseOnTuesday = dosingData[channel].dose[i].tuesday;
+            bool doseOnWednesday = dosingData[channel].dose[i].wednesday;
+            bool doseOnThursday = dosingData[channel].dose[i].thursday;
+            bool doseOnFriday = dosingData[channel].dose[i].friday;
+            bool doseOnSaturday = dosingData[channel].dose[i].saturday;
+            bool doseOnSunday = dosingData[channel].dose[i].sunday;
 
-                  if (timeinfo.tm_hour == hour && timeinfo.tm_min == minute) {
-                    Serial.println("Now I dose");
-                    uint16_t volume = dosingData[idxChannel].dose[idxScheduling] >> 18;
-                    if (volume == 0x3FFF) continue;  // default value from EEPROM
+            if ((dayOfWeek == SUNDAY && doseOnSunday) || (dayOfWeek == MONDAY && doseOnMonday) || (dayOfWeek == TUESDAY && doseOnTuesday) || (dayOfWeek == WEDNESDAY && doseOnWednesday) || (dayOfWeek == THURSDAY && doseOnThursday) || (dayOfWeek == FRIDAY && doseOnFriday) || (dayOfWeek == SATURDAY && doseOnSaturday)) {
+              hour = (uint32_t)dosingData[channel].dose[i].hour;
+              minute = (uint32_t)dosingData[channel].dose[i].minute;
 
-                    uint32_t stepsPerDose = (uint32_t)volume * STEPS_PER_REVOLUTION / dosingData[idxChannel].factor;
+              // Skip if time is invalid (0xFF sentinel)
+              if (hour == 0xFF || minute == 0xFF) continue;
 
-                    // Enable stepper driver
-                    digitalWrite(hwConfig[idxChannel].pinEnable, LOW);
-                    digitalWrite(hwConfig[idxChannel].pinDir, HIGH);
+              struct tm scheduled_tm = timeinfo;
+              scheduled_tm.tm_hour = hour;
+              scheduled_tm.tm_min = minute;
+              scheduled_tm.tm_sec = 0;
+              scheduled_tm.tm_isdst = -1;
 
-                    // Flush stepsPerDose
-                    for (int i = 0; i < stepsPerDose; i++) {
-                      digitalWrite(hwConfig[idxChannel].pinStep, HIGH);
-                      delayMicroseconds(2);
-                      digitalWrite(hwConfig[idxChannel].pinStep, LOW);
-                      delayMicroseconds(200);
-                      esp_task_wdt_reset();
-                    }
-                    // disable stepper driver
-                    digitalWrite(hwConfig[idxChannel].pinEnable, HIGH);
+              time_t scheduled_epoch = mktime(&scheduled_tm);
 
-                    dosingData[idxChannel].lastDoseTime = timeinfo;
-                    write_eeprom_data();
-                  }
-                }
+              if (last_epoch < scheduled_epoch && scheduled_epoch <= now_epoch) {
+                volume = dosingData[channel].dose[i].volume_ul;
+                if (volume == 0xFFFFFFFF) continue;  // default value from EEPROM
+
+                Serial.println("Now I dose");
+
+                uint32_t stepsPerDose = (uint32_t)volume * PULSES_PER_REVOLUTION / dosingData[channel].factor;
+
+                relative_function_pulses(channel + 1, true, MAX_SPEED, ACCELERATION, stepsPerDose);
+
+                dosingData[channel].lastDoseTime = timeinfo;
+                write_eeprom_data();
               }
             }
           }
-        } else {
-          Serial.println("Error getting localtime");
         }
-        break;
-      case MODE_CALIBRATION:
-
-        // Enable stepper driver
-        digitalWrite(hwConfig[channel].pinEnable, LOW);
-        digitalWrite(hwConfig[channel].pinDir, HIGH);
-
-        // Flush 25 revolutions
-        for (int i = 0; i < STEPS_PER_REVOLUTION * 25; i++) {
-          digitalWrite(hwConfig[channel].pinStep, HIGH);
-          delayMicroseconds(2);  // Short Pulse
-          digitalWrite(hwConfig[channel].pinStep, LOW);
-          delayMicroseconds(200);
-          esp_task_wdt_reset();
-        }
-
-        // Disable stepper driver
-        digitalWrite(hwConfig[channel].pinEnable, HIGH);
-
-        mode = MODE_SCHEDULER;
-        break;
-
-      case MODE_FLUSH:
-        // remember current flush channel to decide weatcher we change the channel or
-        flushchannel = channel;
-
-        // Enable stepper driver
-        digitalWrite(hwConfig[flushchannel].pinEnable, LOW);
-        digitalWrite(hwConfig[flushchannel].pinDir, HIGH);
-
-        // Flush 25 revolutions
-        for (int i = 0; i < STEPS_PER_REVOLUTION * 25; i++) {
-          digitalWrite(hwConfig[flushchannel].pinStep, HIGH);
-          delayMicroseconds(2);  // Short Pulse
-          digitalWrite(hwConfig[flushchannel].pinStep, LOW);
-          delayMicroseconds(200);
-          esp_task_wdt_reset();
-          if (channel == 255 || channel != flushchannel) {
-            break;
-          }
-        }
-        // Disable stepper driver
-        digitalWrite(hwConfig[flushchannel].pinEnable, HIGH);
-
-        // switch to scheduler if channel was not switched or button was disabled
-        if (channel == 255 || channel == flushchannel) {
-          mode = MODE_SCHEDULER;  
-        }
-        break;
-      default:
-        Serial.println("ERROR: Unknown mode");
-        break;
-    }
-
-    // safety, turn pump off
-    for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
-      digitalWrite(hwConfig[idxChannel].pinEnable, HIGH);
+        last_checked_time = timeinfo;
+      } else {
+        Serial.println("Error getting localtime");
+      }
     }
 
     delay(10);
     esp_task_wdt_reset();
     esp_task_wdt_reset_user(MotorDriverTaskWatchdog);
+  }
+}
+
+void serialReaderTask(void* param) {
+  uint8_t buf[64];
+  size_t len = 0;
+
+  for (;;) {
+    if (waitingForACK(buf, len)) {
+      // frame stored in buf with length len; additional processing can go here
+    }
+    delay(500);
   }
 }
 
@@ -855,6 +1528,7 @@ void WebServerTask(void* param) {
     server.sendHeader("Connection", "close");
     server.send(200, "text/html", index_html);
   });
+
   // Request for the latest sensor readings
   server.on("/lastdosetime", HTTP_GET, []() {
     String json = getLastDoseTime();
@@ -862,13 +1536,30 @@ void WebServerTask(void* param) {
     server.send(200, "application/json", json);
   });
 
-  server.on("/getdosescheduling", HTTP_GET, []() {
-    if (server.hasArg("channel")) {
-      uint8_t requestedChannel = (uint8_t)server.arg("channel").toInt();
+  server.on("/getdosescheduling", HTTP_POST, []() {
+    if (server.hasArg("plain")) {
+
+      String body = server.arg("plain");
+
+      JSONVar doc = JSON.parse(body);
+
+      if (JSON.typeof(doc) == "undefined") {
+        server.send(400, "text/plain", "Invalid JSON");
+        return;
+      }
+
+      if (!doc.hasOwnProperty("channel")) {
+        server.send(400, "text/plain", "Missing channel");
+        return;
+      }
+
+      uint8_t requestedChannel = (int)doc["channel"];
+
       String json = getSchedulerData(requestedChannel - 1);
       server.send(200, "application/json", json);
+
     } else {
-      server.send(200, "text/plain", "No channel received");
+      server.send(400, "text/plain", "No JSON body");
     }
   });
 
@@ -878,26 +1569,38 @@ void WebServerTask(void* param) {
     server.send(200, "application/json", json);
   });
 
+  server.on("/setcalibrationdata", HTTP_POST, []() {
+    if (server.hasArg("plain")) {
 
-  server.on("/calibration", HTTP_GET, []() {
-    bool bValidData = 0;
-    for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
-      String strIdxChannel = String(idxChannel + 1, DEC);
-      if (server.hasArg("CalibrationDataChannel" + strIdxChannel)) {
-        uint32_t calibrationVolumeMlPerMinute = (uint32_t)server.arg("CalibrationDataChannel" + strIdxChannel).toInt();
-        dosingData[idxChannel].factor = calibrationVolumeMlPerMinute / 25;  // Rotations per calibration
-        bValidData = 1;
+      String body = server.arg("plain");
+
+      JSONVar doc = JSON.parse(body);
+
+      if (JSON.typeof(doc) == "undefined") {
+        server.send(400, "text/plain", "Invalid JSON");
+        return;
       }
+
+      bool bValidData = 0;
+      for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
+        String strIdxChannel = "ch" + String(idxChannel + 1, DEC);
+
+        if (doc.hasOwnProperty(strIdxChannel)) {
+          uint32_t calibrationVolumeMlPerMinute = (uint32_t)doc[strIdxChannel];
+          dosingData[idxChannel].factor = calibrationVolumeMlPerMinute / 25;  // Rotations per calibration
+          write_eeprom_data();
+        } else {
+          server.send(400, "text/plain", "Missing channel" + strIdxChannel);
+          return;
+        }
+      }
+      server.send(200, "text/plain", "/");
+    } else {
+      server.send(400, "text/plain", "failed parse json");
     }
-    // write EEPROM
-    if (bValidData) {
-      write_eeprom_data();
-    }
-    server.send(200, "text/plain", "/");
   });
 
-  // Route for root / web page
-  server.on("/setWiFi", HTTP_POST, []() {
+  server.on("/set_wifi", HTTP_POST, []() {
     if (server.hasArg("ssid") && server.hasArg("password")) {
       // overwrite EEPROM
       writeWifiCredentials(server.arg("ssid"), server.arg("password"));
@@ -909,72 +1612,154 @@ void WebServerTask(void* param) {
     }
   });
 
+  server.on("/singleshot", HTTP_POST, []() {
+    if (server.hasArg("channel") && server.hasArg("volume")) {
+      uint8_t channel = (uint8_t)server.arg("channel").toInt();
+      uint32_t single_shot_volume = (uint32_t)server.arg("volume").toInt();
+      uint32_t stepsPerDose = (uint32_t)single_shot_volume * PULSES_PER_REVOLUTION / dosingData[channel].factor;
 
-  server.on("/flush", HTTP_GET, []() {
-    if (server.hasArg("button") && server.hasArg("state")) {
-      mode = MODE_FLUSH;
-      if (server.arg("state").compareTo("on")) {
-        channel = (uint8_t)server.arg("button").toInt() - 1;
-        Serial.print("Activating Flush: ");
-        Serial.println(channel + 1);
-      } else {
-        channel = 255;
-        Serial.println("Turning Flush off: ");
-      }
-      // Code to activate the specific flush and deactivate others
+      relative_function_pulses(channel, true, MAX_SPEED, ACCELERATION, stepsPerDose);
+
+
+      Serial.printf("Dose %u ml on channel: %u\n", single_shot_volume, channel);
     }
     server.send(200, "text/plain", "Command received");
   });
 
-  server.on("/setchannelschedulingdata", HTTP_GET, []() {
-    Serial.println("setchannelschedulingdata");
+  server.on("/calibrate_servo_driver", HTTP_POST, []() {
     if (server.hasArg("channel")) {
-      uint8_t writeChannel = (uint8_t)server.arg("channel").toInt() - 1;
+      uint8_t channel = (uint8_t)server.arg("channel").toInt();
 
-      for (int idxScheduling = 0; idxScheduling < NUM_DOSE_SETTINGS; idxScheduling++) {
+      calibrate_encoder(channel);
+      Serial.printf("Calibration started for channel %d\n", channel);
+    }
+    server.send(200, "text/plain", "Command received");
+  });
 
-        String strIdxScheduling = String(idxScheduling, DEC);
+  server.on("/back2bottle", HTTP_POST, []() {
+    for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
+      relative_function_pulses(idxChannel, false, MAX_SPEED, ACCELERATION, PULSES_PER_REVOLUTION * 50);
+    }
+    server.send(200, "text/plain", "Command received");
+  });
 
-        uint8_t hour = 255;
-        uint8_t minute = 255;
-        uint16_t volume = 0;
+  server.on("/flush", HTTP_POST, []() {
+    if (server.hasArg("plain")) {
 
-        if (server.hasArg("time" + strIdxScheduling)) {
-          String strTime = server.arg("time" + strIdxScheduling);
-          Serial.println(strTime);
-          uint8_t colonIndex = strTime.indexOf(':');
+      String body = server.arg("plain");
 
-          hour = strTime.substring(0, colonIndex).toInt();
-          minute = strTime.substring(colonIndex + 1).toInt();
-        }
-        if (server.hasArg("volume" + strIdxScheduling)) {
-          volume = (uint16_t)server.arg("volume" + strIdxScheduling).toInt();
-        }
+      JSONVar doc = JSON.parse(body);
 
-        // use data as efficient as possible
-        // 14 bit volume
-        //  7 bit weekday
-        //  5 bit hour
-        //  6 bit minute
-        dosingData[writeChannel].dose[idxScheduling] = 0;
-        dosingData[writeChannel].dose[idxScheduling] += minute;
-        dosingData[writeChannel].dose[idxScheduling] += hour << 6;
-
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("monday" + strIdxScheduling) << 11;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("tuesday" + strIdxScheduling) << 12;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("wednesday" + strIdxScheduling) << 13;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("thursday" + strIdxScheduling) << 14;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("friday" + strIdxScheduling) << 15;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("saturday" + strIdxScheduling) << 16;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("sunday" + strIdxScheduling) << 17;
-
-        dosingData[writeChannel].dose[idxScheduling] += volume << 18;
+      if (JSON.typeof(doc) == "undefined") {
+        server.send(400, "text/plain", "Invalid JSON");
+        return;
       }
+      if (!doc.hasOwnProperty("channel")) {
+        server.send(400, "text/plain", "Missing channel");
+        return;
+      }
+      if (!doc.hasOwnProperty("state")) {
+        server.send(400, "text/plain", "Missing channel");
+        return;
+      }
+
+      uint8_t requestedChannel = (int)doc["channel"];
+      if ((bool)doc["state"]) {
+        relative_function_pulses(requestedChannel, true, MAX_SPEED, ACCELERATION, PULSES_PER_REVOLUTION * 25);
+      } else {
+        emergency_stop(requestedChannel);
+      }
+    }
+
+    server.send(200, "text/plain", "Command received");
+  });
+
+  server.on("/setchannelschedulingdata", HTTP_POST, []() {
+    Serial.println("setchannelschedulingdata");
+
+    if (server.hasArg("plain")) {
+
+      String body = server.arg("plain");
+      Serial.println(body);
+
+      JSONVar doc = JSON.parse(body);
+
+      if (JSON.typeof(doc) == "undefined") {
+        server.send(400, "text/plain", "Invalid JSON");
+        return;
+      }
+      if (!doc.hasOwnProperty("channel")) {
+        server.send(400, "text/plain", "Missing channel");
+        return;
+      }
+      uint8_t channel = (uint8_t)doc["channel"] - 1;
+
+      if (channel >= NUM_CHANNELS) {
+        server.send(400, "text/plain", "Invalid channel");
+        return;
+      }
+
+      Serial.println(channel);
+      for (int i = 0; i < NUM_DOSE_SETTINGS; i++) {
+        dosingData[channel].dose[i].minute = (uint8_t)doc["dose"][i]["minute"];
+        dosingData[channel].dose[i].hour = (uint8_t)doc["dose"][i]["hour"];
+
+        dosingData[channel].dose[i].monday = (bool)doc["dose"][i]["monday"];
+        dosingData[channel].dose[i].tuesday = (bool)doc["dose"][i]["tuesday"];
+        dosingData[channel].dose[i].wednesday = (bool)doc["dose"][i]["wednesday"];
+        dosingData[channel].dose[i].thursday = (bool)doc["dose"][i]["thursday"];
+        dosingData[channel].dose[i].friday = (bool)doc["dose"][i]["friday"];
+        dosingData[channel].dose[i].saturday = (bool)doc["dose"][i]["saturday"];
+        dosingData[channel].dose[i].sunday = (bool)doc["dose"][i]["sunday"];
+
+        dosingData[channel].dose[i].volume_ul = (uint32_t)doc["dose"][i]["volume_u_l"];
+      }
+      dosingData[channel].checksum = calculate_channel_checksum(&dosingData[channel]);
       // write EEPROM
       write_eeprom_data();
+      server.send(200, "text/plain", "/");
     } else {
-      server.send(200, "text/plain", "Channel not found");
+      server.send(200, "text/plain", "No json received");
     }
+  });
+
+  server.on("/get_serial_log", HTTP_GET, []() {
+    JSONVar logData;
+    int start_idx = (frame_buffer_count < FRAME_BUFFER_SIZE) ? 0 : frame_buffer_head;
+    int count = 0;
+    
+    for (int i = 0; i < frame_buffer_count && count < FRAME_BUFFER_SIZE; i++) {
+      int idx = (start_idx + i) % FRAME_BUFFER_SIZE;
+      char frameStr[256] = "";
+      char hexStr[10];
+
+      for (size_t j = 0; j < frame_buffer[idx].length; j++) {
+        snprintf(hexStr, 10, "%02X ", frame_buffer[idx].frame[j]);
+        strcat(frameStr, hexStr);
+      }
+
+      // compute human readable timestamp from stored millis()
+      unsigned long now_ms = millis();
+      long delta_ms = (long)(now_ms - frame_buffer[idx].timestamp_ms);
+      time_t now_t = time(NULL);
+      time_t frame_t = now_t - delta_ms / 1000;
+      struct tm timeinfo;
+      localtime_r(&frame_t, &timeinfo);
+      char timeStr[22];
+      snprintf(timeStr, sizeof(timeStr), "%04d-%02d-%02d %02d:%02d:%02d",
+               timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
+               timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
+
+      logData[count]["timestamp_ms"] = frame_buffer[idx].timestamp_ms;
+      logData[count]["timestamp"] = timeStr;
+      logData[count]["type"] = frame_buffer[idx].is_response ? "RX" : "TX";
+      logData[count]["data"] = frameStr;
+      logData[count]["length"] = (int)frame_buffer[idx].length;
+      count++;
+    }
+    
+    String jsonString = JSON.stringify(logData);
+    server.send(200, "application/json", jsonString);
   });
 
   // Start server
@@ -1069,6 +1854,15 @@ void setup() {
     1,                       // Priority of the task
     &MotorDriverTaskHandle,  // Task handle.
     0);                      // Core where the task should run
+
+  xTaskCreatePinnedToCore(
+    serialReaderTask,         // Function to implement the task
+    "SerialReader",           // Name of the task
+    4096,                     // Stack size in words
+    NULL,                     // Task input parameter
+    2,                        // Priority of the task
+    &serialReaderTaskHandle,  // Task handle.
+    0);                       // Core where the task should run
 
   xTaskCreatePinnedToCore(
     WebServerTask,   // Function to implement the task
