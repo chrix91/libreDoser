@@ -1431,8 +1431,6 @@ void MotorDriverTask(void* param) {
     set_holding_current(channel);
     delay(500);
     set_subdivision(channel, PULSES_PER_REVOLUTION / 200);
-    delay(500);
-    calibrate_encoder(channel);
   }
 
   for (;;) {
@@ -1638,7 +1636,7 @@ void WebServerTask(void* param) {
 
   server.on("/back2bottle", HTTP_POST, []() {
     for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
-      relative_function_pulses(idxChannel, false, MAX_SPEED, ACCELERATION, PULSES_PER_REVOLUTION * 50);
+      relative_function_pulses(idxChannel + 1, false, MAX_SPEED, ACCELERATION, PULSES_PER_REVOLUTION * 50);
     }
     server.send(200, "text/plain", "Command received");
   });
