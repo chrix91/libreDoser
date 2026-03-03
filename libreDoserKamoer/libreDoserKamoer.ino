@@ -27,14 +27,6 @@ static esp_task_wdt_user_handle_t MotorDriverTaskWatchdog;
 
 esp_task_wdt_config_t WDT_TIMEOUT;
 
-// note: the ESP32 boot ROM always prints its startup log at 74 880 baud
-// (this is independent of the value below).  If the serial monitor is left at
-// 38 400 you will see the initial boot text as gibberish.  For convenience we
-// use the more common 115 200 for the application itself.
-// note: the ESP32 boot ROM always prints its startup log at 74 880 baud
-// (this is independent of the value below).  If the serial monitor is left at
-// 38 400 you will see the initial boot text as gibberish.  For convenience we
-// use the more common 115 200 for the application itself.
 const int UART_BAUD = 115200;
 
 struct DoseDate
@@ -54,7 +46,7 @@ struct DoseDate
 struct ChannelData
 {
   struct tm lastDoseTime; // 8 byte
-  uint32_t factor;        // 10 microliters  4 bytes
+  float factor;        // 10 microliters  4 bytes
   DoseDate dose[NUM_DOSE_SETTINGS];
   uint32_t checksum;
 } __attribute((__packed__));                               // 60 bytes
@@ -107,33 +99,47 @@ const char index_html[] PROGMEM = R"rawliteral(
 	<title>Libre-Doser Control Panel</title>
 
 	<style>
+		/* Coral reef theme */
 		body {
-			font-family: Arial, sans-serif;
+			font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+			margin: 0;
+			background: linear-gradient(135deg, #88d8f7 0%, #187bcd 100%);
+			color: #023047;
 		}
 
+		/* Navigation tabs */
 		.tab {
 			display: flex;
-			border: 1px solid #ccc;
-			background: #f1f1f1;
+			background: #016064; /* deep teal */
+			box-shadow: 0 2px 4px rgba(0,0,0,.2);
 		}
 
 		.tab button {
-			padding: 14px 16px;
+			padding: 12px 18px;
 			border: none;
 			background: none;
+			color: #ffe5d9;
 			cursor: pointer;
 			font-size: 16px;
+			transition: background .3s, color .3s;
+		}
+
+		.tab button:hover {
+			background: rgba(255,229,217,0.2);
 		}
 
 		.tab button.active {
-			background: #ccc;
+			background: #ff7f50; /* coral */
+			color: #023047;
 		}
 
 		.tabcontent {
 			display: none;
-			padding: 12px;
-			border: 1px solid #ccc;
+			padding: 20px;
+			border: 1px solid #ff7f50;
 			border-top: none;
+			background: #fffaf0;
+			border-radius: 0 0 8px 8px;
 		}
 
 		.flush-btn {
@@ -143,12 +149,20 @@ const char index_html[] PROGMEM = R"rawliteral(
 			border: none;
 			border-radius: 5px;
 			color: #fff;
-			background: #f44336;
+			background: #ff7f50;
 			cursor: pointer;
+			transition: background .3s;
 		}
 
 		.flush-btn.active {
-			background: #4CAF50;
+			background: #023047;
+		}
+
+		/* form inputs */
+		input[type="number"], input[type="time"], input[type="text"], input[type="password"] {
+			padding: 6px;
+			border: 1px solid #ccc;
+			border-radius: 4px;
 		}
 	</style>
 </head>
@@ -173,6 +187,10 @@ const char index_html[] PROGMEM = R"rawliteral(
 		<p id="last_dose_time_channel1"></p>
 		<p id="last_dose_time_channel2"></p>
 		<p id="last_dose_time_channel3"></p>
+		<p id="last_dose_time_channel4"></p>
+		<p id="last_dose_time_channel5"></p>
+		<p id="last_dose_time_channel6"></p>
+		<p id="last_dose_time_channel7"></p>
 	</section>
 
 	<section id="Scheduling" class="tabcontent">
@@ -183,15 +201,31 @@ const char index_html[] PROGMEM = R"rawliteral(
 				<li>
 					<input type="radio" value="1" name="channel" id="1" onclick="getDoseSchedulingTime(1);"
 						checked="checked" />
-					<label for="1">Channel 1</label>
+					<label for="1">KH</label>
 				</li>
 				<li>
 					<input type="radio" value="2" name="channel" id="2" onclick="getDoseSchedulingTime(2);" />
-					<label for="2">Channel 2</label>
+					<label for="2">Ca1</label>
 				</li>
 				<li>
 					<input type="radio" value="3" name="channel" id="3" onclick="getDoseSchedulingTime(3);" />
-					<label for="3">Channel 3</label>
+					<label for="3">Ca2</label>
+				</li>
+				<li>
+					<input type="radio" value="4" name="channel" id="4" onclick="getDoseSchedulingTime(4);" />
+					<label for="4">nutri-basic #1</label>
+				</li>
+				<li>
+					<input type="radio" value="5" name="channel" id="5" onclick="getDoseSchedulingTime(5);" />
+					<label for="5">nutri-basic #2</label>
+				</li>
+				<li>
+					<input type="radio" value="6" name="channel" id="6" onclick="getDoseSchedulingTime(6);" />
+					<label for="6">chem-individual IF</label>
+				</li>
+				<li>
+					<input type="radio" value="7" name="channel" id="7" onclick="getDoseSchedulingTime(7);" />
+					<label for="7">Free</label>
 				</li>
 			</ul>
 			<table>
@@ -346,30 +380,44 @@ const char index_html[] PROGMEM = R"rawliteral(
 	<section id="SingleShot" class="tabcontent">
 		<h3>Channel</h3>
 		<p>Select Channel:</p>
-		<label><input type="radio" value="1" name="single_shot_channel" checked> Channel 1</label><br>
-		<label><input type="radio" value="2" name="single_shot_channel"> Channel 2</label><br>
-		<label><input type="radio" value="3" name="single_shot_channel"> Channel 3</label><br>
+		<label><input type="radio" value="1" name="single_shot_channel" checked> KH </label><br>
+		<label><input type="radio" value="2" name="single_shot_channel"> Ca1 </label><br>
+		<label><input type="radio" value="3" name="single_shot_channel"> Ca2 </label><br>
+		<label><input type="radio" value="4" name="single_shot_channel"> nutri-basic #1 </label><br>
+		<label><input type="radio" value="5" name="single_shot_channel"> nutri-basic #2 </label><br>
+		<label><input type="radio" value="6" name="single_shot_channel"> chem-individual IF</label><br>
+		<label><input type="radio" value="7" name="single_shot_channel"> Free </label><br>
 
 		<input type="number" name="volume" id="single_shot_volume" min="0">
 		<button onclick="sendSingleShot()">Dose</button>
 
 	</section>
 
-	<section id="Calibration" class="tabcontent">
-		<h3>Calibration</h3>
-		<form>
-			<label>Channel 1 <input type="number" id="calibration1" min="0"></label><br>
-			<label>Channel 2 <input type="number" id="calibration2" min="0"></label><br>
-			<label>Channel 3 <input type="number" id="calibration3" min="0"></label><br>
-		</form>
-		<button class="submit_calibration_btn">Save</button>
-	</section>
+  <section id="Calibration" class="tabcontent">
+    <h3>Calibration</h3>
+    <form id="calibrationForm" style="display:flex;flex-direction:column;gap:10px;align-items:flex-start;max-width:360px;">
+      <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">KH:<input type="number" id="calibration1" min="0" style="width:140px;"></label>
+      <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">Ca1:<input type="number" id="calibration2" min="0" style="width:140px;"></label>
+      <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">Ca2:<input type="number" id="calibration3" min="0" style="width:140px;"></label>
+      <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">nutri-basic #1:<input type="number" id="calibration4" min="0" style="width:140px;"></label>
+      <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">nutri-basic #2:<input type="number" id="calibration5" min="0" style="width:140px;"></label>
+      <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">chem-individual IF:<input type="number" id="calibration6" min="0" style="width:140px;"></label>
+      <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">Free:<input type="number" id="calibration7" min="0" style="width:140px;"></label>
+      <div style="margin-top:4px;">
+        <button class="submit_calibration_btn" style="background:#ff7f50;color:#fff;border:none;padding:8px 14px;border-radius:6px;">Save</button>
+      </div>
+    </form>
+  </section>
 
 	<section id="Flush" class="tabcontent">
 		<h3>Flush</h3>
-		<button class="flush-btn" data-id="1">Flush 1: Off</button>
-		<button class="flush-btn" data-id="2">Flush 2: Off</button>
-		<button class="flush-btn" data-id="3">Flush 3: Off</button>
+		<button class="flush-btn" data-id="1"> Flush KH: Off</button><br>
+		<button class="flush-btn" data-id="2"> Flush Ca1: Off</button><br>
+		<button class="flush-btn" data-id="3"> Flush Ca2: Off</button><br>
+		<button class="flush-btn" data-id="4"> Flush nutri-basic #1: Off</button><br>
+		<button class="flush-btn" data-id="5"> Flush nutri-basic #2: Off</button><br>
+		<button class="flush-btn" data-id="6"> Flush chem-individual IF: Off</button><br>
+		<button class="flush-btn" data-id="7"> Flush Free: Off</button><br>
 	</section>
 
 	<section id="BackToBottle" class="tabcontent">
@@ -378,9 +426,13 @@ const char index_html[] PROGMEM = R"rawliteral(
 	</section>
 
 	<section id="SERVO42D" class="tabcontent">
-		<button onclick="calibrate_servo_driver(1)">Treiber 1 kalibrieren</button>
-		<button onclick="calibrate_servo_driver(2)">Treiber 2 kalibrieren</button>
-		<button onclick="calibrate_servo_driver(3)">Treiber 3 kalibrieren</button>
+		<button onclick="calibrate_servo_driver(1)">Treiber 1 kalibrieren</button><br>
+		<button onclick="calibrate_servo_driver(2)">Treiber 2 kalibrieren</button><br>
+		<button onclick="calibrate_servo_driver(3)">Treiber 3 kalibrieren</button><br>
+		<button onclick="calibrate_servo_driver(4)">Treiber 4 kalibrieren</button><br>
+		<button onclick="calibrate_servo_driver(5)">Treiber 5 kalibrieren</button><br>
+		<button onclick="calibrate_servo_driver(6)">Treiber 6 kalibrieren</button><br>
+		<button onclick="calibrate_servo_driver(7)">Treiber 7 kalibrieren</button><br>
 	</section>
 
 	<section id="SerialLog" class="tabcontent">
@@ -443,7 +495,11 @@ const char index_html[] PROGMEM = R"rawliteral(
 				.then(d => {
 					last_dose_time_channel1.textContent = `Channel 1: ${d.last_dose_time_channel1}`;
 					last_dose_time_channel2.textContent = `Channel 2: ${d.last_dose_time_channel2}`;					
-					last_dose_time_channel3.textContent = `Channel 3: ${d.last_dose_time_channel3}`;
+					last_dose_time_channel3.textContent = `Channel 3: ${d.last_dose_time_channel3}`;		
+					last_dose_time_channel4.textContent = `Channel 4: ${d.last_dose_time_channel4}`;		
+					last_dose_time_channel5.textContent = `Channel 5: ${d.last_dose_time_channel5}`;		
+					last_dose_time_channel6.textContent = `Channel 6: ${d.last_dose_time_channel6}`;		
+					last_dose_time_channel7.textContent = `Channel 7: ${d.last_dose_time_channel7}`;
 				});
 		}
 	function loadSerialLog() {
@@ -643,6 +699,10 @@ const parseFrame = (frameData, frameType) => {
 					calibration1.value = d.calibration1;
 					calibration2.value = d.calibration2;
 					calibration3.value = d.calibration3;
+					calibration4.value = d.calibration4;
+					calibration5.value = d.calibration5;
+					calibration6.value = d.calibration6;
+					calibration7.value = d.calibration7;
 				});
 		}
 
@@ -656,7 +716,11 @@ const parseFrame = (frameData, frameType) => {
 							{
 								ch1: Number(calibration1.value),
 								ch2: Number(calibration2.value),
-								ch3: Number(calibration3.value)
+								ch3: Number(calibration3.value),
+								ch4: Number(calibration4.value),
+								ch5: Number(calibration5.value),
+								ch6: Number(calibration6.value),
+								ch7: Number(calibration7.value)
 							}
 						)
 					});
@@ -799,9 +863,9 @@ const parseFrame = (frameData, frameType) => {
 )rawliteral";
 
 // NVM Handling
-const int EEPROM_SIZE = 1024;
-const int START_WIFI_SSID_ADDRESS = sizeof(struct ChannelData) * NUM_CHANNELS;
-const int START_WIFI_PASSWORD_ADDRESS = START_WIFI_SSID_ADDRESS + 32;
+const int EEPROM_SIZE = sizeof(struct ChannelData) * NUM_CHANNELS + 64;
+const int START_WIFI_SSID_ADDRESS = EEPROM_SIZE - 64;
+const int START_WIFI_PASSWORD_ADDRESS = EEPROM_SIZE - 32;
 
 RTC_DS3231 rtc;
 const char *ntpServer = "pool.ntp.org";
@@ -962,7 +1026,7 @@ String getCalibrationData()
   JSONVar status;
   for (uint8_t idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++)
   {
-    status["calibration" + String(idxChannel + 1)] = dosingData[idxChannel].factor * 25; // Value of calibration
+    status["calibration" + String(idxChannel + 1)] = dosingData[idxChannel].factor * REVOLUTIONS_PER_FLUSH * PULSES_PER_REVOLUTION; // Value of calibration
   }
   String jsonString = JSON.stringify(status);
   return jsonString;
@@ -1436,22 +1500,18 @@ void MotorDriverTask(void *param)
 
   uint8_t channel = 0;
 
-  for (channel = 1; channel <= 1; channel++)
+  for (channel = 1; channel <= NUM_CHANNELS; channel++)
   {
     read_version(channel);
-    delay(500);
     read_all_param(channel);
-    delay(500);
     screen_off(channel);
-    delay(500);
-    // set_work_mode(idxChannel, WORK_MODE_SR_CLOSE);
     set_work_mode(channel, WORK_MODE_SR_CLOSE);
-    delay(500);
-    set_work_current(channel, 800);
-    delay(500);
+    set_work_current(channel, WORK_CURRENT[channel-1]);
     set_holding_current(channel);
-    delay(500);
     set_subdivision(channel, PULSES_PER_REVOLUTION / 200);
+
+    esp_task_wdt_reset();
+    esp_task_wdt_reset_user(MotorDriverTaskWatchdog);
   }
 
   for (;;)
@@ -1477,7 +1537,7 @@ void MotorDriverTask(void *param)
           // skip channel if checksum is wrong or channel is not calibrated yet
           if (!is_channel_valid(channel))
             continue;
-          if (dosingData[channel].factor == 0)
+          if (dosingData[channel].factor <= 0.0)
             continue;
           for (uint8_t i = 0; i < NUM_DOSE_SETTINGS; i++)
           {
@@ -1515,9 +1575,12 @@ void MotorDriverTask(void *param)
 
                 Serial.println("Now I dose");
 
-                uint32_t stepsPerDose = (uint32_t)volume * PULSES_PER_REVOLUTION / dosingData[channel].factor;
+                {
+                  float stepsPerDose_f = (float)volume * (float)PULSES_PER_REVOLUTION / dosingData[channel].factor;
+                  uint32_t stepsPerDose = (uint32_t)(stepsPerDose_f + 0.5f);
+                }
 
-                relative_function_pulses(channel + 1, true, MAX_SPEED, ACCELERATION, stepsPerDose);
+                relative_function_pulses(channel + 1, true, MAX_SPEED[channel], ACCELERATION, stepsPerDose);
 
                 dosingData[channel].lastDoseTime = timeinfo;
                 write_eeprom_data();
@@ -1623,8 +1686,8 @@ void WebServerTask(void *param)
         String strIdxChannel = "ch" + String(idxChannel + 1, DEC);
 
         if (doc.hasOwnProperty(strIdxChannel)) {
-          uint32_t calibrationVolumeMlPerMinute = (uint32_t)doc[strIdxChannel];
-          dosingData[idxChannel].factor = calibrationVolumeMlPerMinute / 25;  // Rotations per calibration
+          float calibrationVolumeMlPerMinute = (float)doc[strIdxChannel];
+          dosingData[idxChannel].factor = calibrationVolumeMlPerMinute;  // Rotations per calibration
           write_eeprom_data();
         } else {
           server.send(400, "text/plain", "Missing channel" + strIdxChannel);
@@ -1653,9 +1716,12 @@ void WebServerTask(void *param)
     if (server.hasArg("channel") && server.hasArg("volume")) {
       uint8_t channel = (uint8_t)server.arg("channel").toInt();
       uint32_t single_shot_volume = (uint32_t)server.arg("volume").toInt();
-      uint32_t stepsPerDose = (uint32_t)single_shot_volume * PULSES_PER_REVOLUTION / dosingData[channel].factor;
+      {
+        float stepsPerDose_f = (float)single_shot_volume * (float)PULSES_PER_REVOLUTION / dosingData[channel-1].factor;
+        uint32_t stepsPerDose = (uint32_t)(stepsPerDose_f + 0.5f);
+      }
 
-      relative_function_pulses(channel, true, MAX_SPEED, ACCELERATION, stepsPerDose);
+      relative_function_pulses(channel, true, MAX_SPEED[channel-1], ACCELERATION, stepsPerDose);
 
 
       Serial.printf("Dose %u ml on channel: %u\n", single_shot_volume, channel);
@@ -1675,7 +1741,7 @@ void WebServerTask(void *param)
   server.on("/back2bottle", HTTP_POST, []()
             {
     for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
-      relative_function_pulses(idxChannel + 1, false, MAX_SPEED, ACCELERATION, PULSES_PER_REVOLUTION * 50);
+      relative_function_pulses(idxChannel + 1, false, MAX_SPEED[idxChannel], ACCELERATION, PULSES_PER_REVOLUTION * 50);
     }
     server.send(200, "text/plain", "Command received"); });
 
@@ -1702,7 +1768,7 @@ void WebServerTask(void *param)
 
       uint8_t requestedChannel = (int)doc["channel"];
       if ((bool)doc["state"]) {
-        relative_function_pulses(requestedChannel, true, MAX_SPEED, ACCELERATION, PULSES_PER_REVOLUTION * 25);
+        relative_function_pulses(requestedChannel, true, MAX_SPEED[requestedChannel-1], ACCELERATION, PULSES_PER_REVOLUTION * 25);
       } else {
         emergency_stop(requestedChannel);
       }

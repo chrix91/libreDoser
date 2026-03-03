@@ -4,7 +4,8 @@ const int SERVO_BAUD = 38400;
 const int PULSES_PER_REVOLUTION = 3200;
 const int REVOLUTIONS_PER_FLUSH = 25;
 const int ACCELERATION = 128;
-const int MAX_SPEED = 350;
+const int MAX_SPEED[7] = {350, 350, 350, 300, 300, 300, 120};
+const int WORK_CURRENT[7] = {800, 800, 800, 600, 600, 600, 200};
 
 // ================= Read-only commands =================
 const uint8_t CODE_READ_ENCODER_MULTI_TURN = 0x30;
