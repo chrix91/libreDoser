@@ -46,7 +46,7 @@ struct DoseDate
 struct ChannelData
 {
   struct tm lastDoseTime; // 8 byte
-  float factor;        // 10 microliters  4 bytes
+  uint32_t factor;        // 10 microliters  4 bytes
   DoseDate dose[NUM_DOSE_SETTINGS];
   uint32_t checksum;
 } __attribute((__packed__));                               // 60 bytes
@@ -862,10 +862,7 @@ const parseFrame = (frameData, frameType) => {
 </html>
 )rawliteral";
 
-// NVM Handling
-const int EEPROM_SIZE = sizeof(struct ChannelData) * NUM_CHANNELS + 64;
-const int START_WIFI_SSID_ADDRESS = EEPROM_SIZE - 64;
-const int START_WIFI_PASSWORD_ADDRESS = EEPROM_SIZE - 32;
+
 
 RTC_DS3231 rtc;
 const char *ntpServer = "pool.ntp.org";
@@ -1026,7 +1023,7 @@ String getCalibrationData()
   JSONVar status;
   for (uint8_t idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++)
   {
-    status["calibration" + String(idxChannel + 1)] = dosingData[idxChannel].factor * REVOLUTIONS_PER_FLUSH * PULSES_PER_REVOLUTION; // Value of calibration
+    status["calibration" + String(idxChannel + 1)] = dosingData[idxChannel].factor * 25; // Value of calibration
   }
   String jsonString = JSON.stringify(status);
   return jsonString;
@@ -1537,7 +1534,7 @@ void MotorDriverTask(void *param)
           // skip channel if checksum is wrong or channel is not calibrated yet
           if (!is_channel_valid(channel))
             continue;
-          if (dosingData[channel].factor <= 0.0)
+          if (dosingData[channel].factor == 0)
             continue;
           for (uint8_t i = 0; i < NUM_DOSE_SETTINGS; i++)
           {
@@ -1575,10 +1572,7 @@ void MotorDriverTask(void *param)
 
                 Serial.println("Now I dose");
 
-                {
-                  float stepsPerDose_f = (float)volume * (float)PULSES_PER_REVOLUTION / dosingData[channel].factor;
-                  uint32_t stepsPerDose = (uint32_t)(stepsPerDose_f + 0.5f);
-                }
+                uint32_t stepsPerDose = (uint32_t)volume * PULSES_PER_REVOLUTION / dosingData[channel].factor;
 
                 relative_function_pulses(channel + 1, true, MAX_SPEED[channel], ACCELERATION, stepsPerDose);
 
@@ -1686,8 +1680,8 @@ void WebServerTask(void *param)
         String strIdxChannel = "ch" + String(idxChannel + 1, DEC);
 
         if (doc.hasOwnProperty(strIdxChannel)) {
-          float calibrationVolumeMlPerMinute = (float)doc[strIdxChannel];
-          dosingData[idxChannel].factor = calibrationVolumeMlPerMinute;  // Rotations per calibration
+          uint32_t calibrationVolumeMlPerMinute = (uint32_t)doc[strIdxChannel];
+          dosingData[idxChannel].factor = calibrationVolumeMlPerMinute / 25;  // Rotations per calibration
           write_eeprom_data();
         } else {
           server.send(400, "text/plain", "Missing channel" + strIdxChannel);
@@ -1716,10 +1710,7 @@ void WebServerTask(void *param)
     if (server.hasArg("channel") && server.hasArg("volume")) {
       uint8_t channel = (uint8_t)server.arg("channel").toInt();
       uint32_t single_shot_volume = (uint32_t)server.arg("volume").toInt();
-      {
-        float stepsPerDose_f = (float)single_shot_volume * (float)PULSES_PER_REVOLUTION / dosingData[channel-1].factor;
-        uint32_t stepsPerDose = (uint32_t)(stepsPerDose_f + 0.5f);
-      }
+      uint32_t stepsPerDose = (uint32_t)single_shot_volume * PULSES_PER_REVOLUTION / dosingData[channel].factor;
 
       relative_function_pulses(channel, true, MAX_SPEED[channel-1], ACCELERATION, stepsPerDose);
 
