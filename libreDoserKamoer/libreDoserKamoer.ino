@@ -8,7 +8,6 @@
 #include <WiFiUdp.h>
 #include <Wire.h>
 #include "RTClib.h"
-#include "configuration.h"
 #include "nvdata.h"
 #include "servo42d.h"
 
@@ -29,27 +28,6 @@ esp_task_wdt_config_t WDT_TIMEOUT;
 
 const int UART_BAUD = 115200;
 
-struct DoseDate
-{
-  uint32_t volume_ul;
-  uint8_t hour;
-  uint8_t minute;
-  bool monday;
-  bool tuesday;
-  bool wednesday;
-  bool thursday;
-  bool friday;
-  bool saturday;
-  bool sunday;
-} __attribute((__packed__));
-
-struct ChannelData
-{
-  struct tm lastDoseTime; // 8 byte
-  uint32_t factor;        // 10 microliters  4 bytes
-  DoseDate dose[NUM_DOSE_SETTINGS];
-  uint32_t checksum;
-} __attribute((__packed__));                               // 60 bytes
 __NOINIT_ATTR struct ChannelData dosingData[NUM_CHANNELS]; // set memory to fast memory or copy data
 
 // Serial frame buffering
@@ -1210,6 +1188,7 @@ void set_subdivision(uint8_t channel, uint8_t mstep)
                            1,
                            frame);
   Serial1.write(frame, len);
+  Serial1.flush();
 }
 
 void calibrate_encoder(uint8_t channel)

@@ -1,4 +1,27 @@
 #include <EEPROM.h>
+#include "configuration.h"
+
+struct DoseDate
+{
+	uint32_t volume_ul;
+	uint8_t hour;
+	uint8_t minute;
+	bool monday;
+	bool tuesday;
+	bool wednesday;
+	bool thursday;
+	bool friday;
+	bool saturday;
+	bool sunday;
+} __attribute((__packed__));
+
+struct ChannelData
+{
+	struct tm lastDoseTime; // 8 byte
+	float factor;        // 10 microliters  4 bytes
+	DoseDate dose[NUM_DOSE_SETTINGS];
+	uint32_t checksum;
+} __attribute((__packed__));                               // 60 bytes
 
 // NVM Handling
 const int EEPROM_SIZE = sizeof(struct ChannelData) * NUM_CHANNELS + 64;
