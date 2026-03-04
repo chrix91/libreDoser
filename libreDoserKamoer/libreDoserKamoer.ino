@@ -26,39 +26,34 @@ static esp_task_wdt_user_handle_t MotorDriverTaskWatchdog;
 
 esp_task_wdt_config_t WDT_TIMEOUT;
 
-const int UART_BAUD = 115200;
-
-__NOINIT_ATTR struct ChannelData dosingData[NUM_CHANNELS]; // set memory to fast memory or copy data
+__NOINIT_ATTR struct ChannelData dosingData[NUM_CHANNELS];  // set memory to fast memory or copy data
 
 // Serial frame buffering
-struct SerialFrame
-{
-  uint32_t timestamp_ms; // Milliseconds since startup
+struct SerialFrame {
+  uint32_t timestamp_ms;  // Milliseconds since startup
   uint8_t frame[64];
   size_t length;
-  bool is_response; // true for response, false for command
+  bool is_response;  // true for response, false for command
 };
 
-const int FRAME_BUFFER_SIZE = 50;
+const int FRAME_BUFFER_SIZE = 200;
 SerialFrame frame_buffer[FRAME_BUFFER_SIZE];
 int frame_buffer_head = 0;
 int frame_buffer_count = 0;
 
-void add_frame_to_buffer(const uint8_t *data, size_t len, bool is_response)
-{
+void add_frame_to_buffer(const uint8_t *data, size_t len, bool is_response) {
   frame_buffer[frame_buffer_head].timestamp_ms = millis();
   memcpy(frame_buffer[frame_buffer_head].frame, data, len);
   frame_buffer[frame_buffer_head].length = len;
   frame_buffer[frame_buffer_head].is_response = is_response;
   frame_buffer_head = (frame_buffer_head + 1) % FRAME_BUFFER_SIZE;
-  if (frame_buffer_count < FRAME_BUFFER_SIZE)
-  {
+  if (frame_buffer_count < FRAME_BUFFER_SIZE) {
     frame_buffer_count++;
   }
 }
 
 // Connection timeout
-const int wifiTimeout = 15000; // 15 seconds
+const int wifiTimeout = 15000;  // 15 seconds
 bool inAPMode = false;
 
 const char *AP_SSID = "libredoser";
@@ -381,10 +376,10 @@ const char index_html[] PROGMEM = R"rawliteral(
       <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">nutri-basic #2:<input type="number" id="calibration5" min="0" style="width:140px;"></label>
       <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">chem-individual IF:<input type="number" id="calibration6" min="0" style="width:140px;"></label>
       <label style="width:100%;display:flex;justify-content:space-between;align-items:center;">Free:<input type="number" id="calibration7" min="0" style="width:140px;"></label>
+    </form>
       <div style="margin-top:4px;">
         <button class="submit_calibration_btn" style="background:#ff7f50;color:#fff;border:none;padding:8px 14px;border-radius:6px;">Save</button>
       </div>
-    </form>
   </section>
 
 	<section id="Flush" class="tabcontent">
@@ -844,8 +839,8 @@ const parseFrame = (frameData, frameType) => {
 
 RTC_DS3231 rtc;
 const char *ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 3600;     // adjust for your timezone
-const int daylightOffset_sec = 3600; // DST offset
+const long gmtOffset_sec = 3600;      // adjust for your timezone
+const int daylightOffset_sec = 3600;  // DST offset
 
 // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
 const int SUNDAY = 0;
@@ -858,92 +853,68 @@ const int SATURDAY = 6;
 
 const long interval = 60000;
 
-void load_eeprom_data()
-{
+void load_eeprom_data() {
   Serial.println("Read EEPROM");
   uint8_t *ptrDosingData = (uint8_t *)&dosingData;
-  for (uint16_t address = 0; address < NUM_CHANNELS * sizeof(struct ChannelData); address++)
-  {
+  for (uint16_t address = 0; address < NUM_CHANNELS * sizeof(struct ChannelData); address++) {
     ptrDosingData[address] = EEPROM.read(address);
   }
 
   // Validate all channels and report status
-  for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++)
-  {
-    if (is_channel_valid(ch))
-    {
+  for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++) {
+    if (is_channel_valid(ch)) {
       Serial.printf("Channel %d: VALID\n", ch);
-    }
-    else
-    {
+    } else {
       Serial.printf("Channel %d: INVALID - data may be corrupted\n", ch);
     }
   }
 }
 
-void write_eeprom_data()
-{
+void write_eeprom_data() {
   Serial.println("Write EEPROM");
 
   uint8_t *ptrDosingData = (uint8_t *)&dosingData;
-  for (uint16_t address = 0; address < NUM_CHANNELS * sizeof(struct ChannelData); address++)
-  {
+  for (uint16_t address = 0; address < NUM_CHANNELS * sizeof(struct ChannelData); address++) {
     EEPROM.write(address, ptrDosingData[address]);
   }
   EEPROM.commit();
   Serial.println("Write EEPROM completed");
 }
 
-void writeWifiCredentials(String ssid, String password)
-{
-  for (uint8_t idxSSID = 0; idxSSID < 32; idxSSID++)
-  {
-    if (idxSSID < ssid.length())
-    {
+void writeWifiCredentials(String ssid, String password) {
+  for (uint8_t idxSSID = 0; idxSSID < 32; idxSSID++) {
+    if (idxSSID < ssid.length()) {
       EEPROM.write(START_WIFI_SSID_ADDRESS + idxSSID, ssid[idxSSID]);
-    }
-    else
-    {
+    } else {
       EEPROM.write(START_WIFI_SSID_ADDRESS + idxSSID, '\0');
     }
   }
 
-  for (uint8_t idx_password = 0; idx_password < 64; idx_password++)
-  {
-    if (idx_password < password.length())
-    {
+  for (uint8_t idx_password = 0; idx_password < 64; idx_password++) {
+    if (idx_password < password.length()) {
       EEPROM.write(START_WIFI_PASSWORD_ADDRESS + idx_password, password[idx_password]);
-    }
-    else
-    {
+    } else {
       EEPROM.write(START_WIFI_PASSWORD_ADDRESS + idx_password, '\0');
     }
   }
 
-  if (EEPROM.commit())
-  {
+  if (EEPROM.commit()) {
     Serial.println("Write Wifi data completed");
-  }
-  else
-  {
+  } else {
     Serial.println("Write Wifi data failed!");
   }
-  delay(100); // Give time for commit to finish safely
+  delay(100);  // Give time for commit to finish safely
 }
 
-int loadWifiCredentials(char *ssid, char *password)
-{
+int loadWifiCredentials(char *ssid, char *password) {
   int connect_ok = NO_ERROR;
-  for (uint8_t idxSSID = 0; idxSSID < 32; idxSSID++)
-  {
+  for (uint8_t idxSSID = 0; idxSSID < 32; idxSSID++) {
     ssid[idxSSID] = EEPROM.read(START_WIFI_SSID_ADDRESS + idxSSID);
   }
   ssid[32] = '\0';
 
-  if (connect_ok == NO_ERROR)
-  {
-    for (uint8_t idx_password = 0; idx_password < 64; idx_password++)
-    {
+  if (connect_ok == NO_ERROR) {
+    for (uint8_t idx_password = 0; idx_password < 64; idx_password++) {
       password[idx_password] = EEPROM.read(START_WIFI_PASSWORD_ADDRESS + idx_password);
     }
     password[64] = '\0';
@@ -952,30 +923,26 @@ int loadWifiCredentials(char *ssid, char *password)
   return connect_ok;
 }
 
-String getLastDoseTime()
-{
+String getLastDoseTime() {
 
   char buf1[20];
   JSONVar status;
-  for (uint8_t idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++)
-  {
+  for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++) {
 
     // Updated now.day to now.date
-    snprintf(buf1, 20, "%02d:%02d:%02d %02d/%02d/%04d", dosingData[idxChannel].lastDoseTime.tm_hour, dosingData[idxChannel].lastDoseTime.tm_min, dosingData[idxChannel].lastDoseTime.tm_sec, dosingData[idxChannel].lastDoseTime.tm_mday, dosingData[idxChannel].lastDoseTime.tm_mon + 1, dosingData[idxChannel].lastDoseTime.tm_year + 1900);
-    status["last_dose_time_channel" + String(idxChannel + 1)] = buf1;
+    snprintf(buf1, 20, "%02d:%02d:%02d %02d/%02d/%04d", dosingData[channel].lastDoseTime.tm_hour, dosingData[channel].lastDoseTime.tm_min, dosingData[channel].lastDoseTime.tm_sec, dosingData[channel].lastDoseTime.tm_mday, dosingData[channel].lastDoseTime.tm_mon + 1, dosingData[channel].lastDoseTime.tm_year + 1900);
+    status["last_dose_time_channel" + String(channel + 1)] = buf1;
   }
   return JSON.stringify(status);
 }
 
-String getSchedulerData(uint8_t requestedChannel)
-{
+String getSchedulerData(uint8_t requestedChannel) {
   Serial.print("Start getSchedulerData channel ");
   Serial.println(requestedChannel + 1);
   JSONVar schedulerData;
   char timebuf[5];
 
-  for (uint8_t i = 0; i < NUM_DOSE_SETTINGS; i++)
-  {
+  for (uint8_t i = 0; i < NUM_DOSE_SETTINGS; i++) {
     schedulerData[i]["monday"] = dosingData[requestedChannel].dose[i].monday;
     schedulerData[i]["tuesday"] = dosingData[requestedChannel].dose[i].tuesday;
     schedulerData[i]["wednesday"] = dosingData[requestedChannel].dose[i].wednesday;
@@ -994,39 +961,32 @@ String getSchedulerData(uint8_t requestedChannel)
   return jsonString;
 }
 
-String getCalibrationData()
-{
+String getCalibrationData() {
 
   char buf1[20];
   JSONVar status;
-  for (uint8_t idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++)
-  {
-    status["calibration" + String(idxChannel + 1)] = dosingData[idxChannel].factor * 25; // Value of calibration
+  for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++) {
+    status["calibration" + String(channel + 1)] = dosingData[channel].factor * 25;  // Value of calibration
   }
   String jsonString = JSON.stringify(status);
   return jsonString;
 }
 
 // ===== Checksum (8-bit sum) =====
-uint8_t checksum_8bit(const uint8_t *data, size_t len)
-{
+uint8_t checksum_8bit(const uint8_t *data, size_t len) {
   uint8_t crc = 0x00;
-  for (size_t i = 0; i < len; i++)
-  {
+  for (size_t i = 0; i < len; i++) {
     crc += data[i];
   }
   return crc;
 }
 
 // ===== CRC32 Calculation =====
-uint32_t crc32_mpeg2(const uint8_t *data, size_t len)
-{
+uint32_t crc32_mpeg2(const uint8_t *data, size_t len) {
   uint32_t crc = 0xFFFFFFFF;
-  for (size_t i = 0; i < len; i++)
-  {
+  for (size_t i = 0; i < len; i++) {
     crc ^= ((uint32_t)data[i]) << 24;
-    for (int j = 0; j < 8; j++)
-    {
+    for (int j = 0; j < 8; j++) {
       crc = (crc << 1) ^ ((crc & 0x80000000) ? 0x04C11DB7 : 0);
     }
   }
@@ -1037,8 +997,7 @@ uint32_t crc32_mpeg2(const uint8_t *data, size_t len)
 // The checksum covers everything *except* the checksum field itself and
 // the lastDoseTime field, since the time is updated frequently and should
 // not invalidate the stored schedule/calibration data.
-uint32_t calculate_channel_checksum(struct ChannelData *channel)
-{
+uint32_t calculate_channel_checksum(struct ChannelData *channel) {
   // start at the first field after lastDoseTime
   uint8_t *base = (uint8_t *)&channel->lastDoseTime + sizeof(channel->lastDoseTime);
   size_t checksum_offset = offsetof(struct ChannelData, checksum);
@@ -1047,14 +1006,12 @@ uint32_t calculate_channel_checksum(struct ChannelData *channel)
 }
 
 // Validate channel data integrity
-bool is_channel_valid(uint8_t channel_idx)
-{
+bool is_channel_valid(uint8_t channel_idx) {
   if (channel_idx >= NUM_CHANNELS)
     return false;
   uint32_t calculated = calculate_channel_checksum(&dosingData[channel_idx]);
   bool valid = (dosingData[channel_idx].checksum == calculated);
-  if (!valid)
-  {
+  if (!valid) {
     Serial.printf("Channel %d checksum mismatch: stored=0x%08lX, calculated=0x%08lX\n",
                   channel_idx, dosingData[channel_idx].checksum, calculated);
   }
@@ -1066,16 +1023,14 @@ size_t build_frame(uint8_t addr,
                    uint8_t cmd,
                    const uint8_t *payload,
                    size_t payload_len,
-                   uint8_t *out_frame)
-{
+                   uint8_t *out_frame) {
 
   size_t index = 0;
   out_frame[index++] = 0xFA;
   out_frame[index++] = addr;
   out_frame[index++] = cmd;
 
-  for (size_t i = 0; i < payload_len; i++)
-  {
+  for (size_t i = 0; i < payload_len; i++) {
     out_frame[index++] = payload[i];
   }
 
@@ -1088,8 +1043,7 @@ size_t build_frame(uint8_t addr,
   Serial.print("Send: ");
   Serial.print(index);
   Serial.print(", data: ");
-  for (size_t i = 0; i < index; i++)
-  {
+  for (size_t i = 0; i < index; i++) {
     if (out_frame[i] < 0x10)
       Serial.print("0");
     Serial.print(out_frame[i], HEX);
@@ -1100,8 +1054,7 @@ size_t build_frame(uint8_t addr,
   return index;
 }
 
-void read_version(uint8_t channel)
-{
+void read_version(uint8_t channel) {
   uint8_t frame[8];
   size_t len = build_frame(channel,
                            CODE_READ_VERSION,
@@ -1113,8 +1066,7 @@ void read_version(uint8_t channel)
   Serial1.flush();
 }
 
-void read_all_param(uint8_t channel)
-{
+void read_all_param(uint8_t channel) {
   uint8_t frame[8];
   size_t len = build_frame(channel,
                            CODE_READ_ALL_PARAMS,
@@ -1126,9 +1078,8 @@ void read_all_param(uint8_t channel)
   Serial1.flush();
 }
 
-void screen_off(uint8_t channel)
-{
-  uint8_t payload[1] = {1};
+void screen_off(uint8_t channel) {
+  uint8_t payload[1] = { 1 };
   uint8_t frame[5];
   size_t len = build_frame(channel,
                            CODE_AUTOMATIC_SCREEN_OFF,
@@ -1139,9 +1090,8 @@ void screen_off(uint8_t channel)
   Serial1.flush();
 }
 
-void set_work_mode(uint8_t channel, uint8_t work_mode)
-{
-  uint8_t payload[1] = {work_mode};
+void set_work_mode(uint8_t channel, uint8_t work_mode) {
+  uint8_t payload[1] = { work_mode };
   uint8_t frame[5];
   size_t len = build_frame(channel,
                            CODE_SET_WORK_MODE,
@@ -1152,9 +1102,8 @@ void set_work_mode(uint8_t channel, uint8_t work_mode)
   Serial1.flush();
 }
 
-void set_work_current(uint8_t channel, uint16_t work_current)
-{
-  uint8_t payload[2] = {(uint8_t)(work_current >> 8) & 0xFF, (uint8_t)work_current & 0xFF};
+void set_work_current(uint8_t channel, uint16_t work_current) {
+  uint8_t payload[2] = { (uint8_t)(work_current >> 8) & 0xFF, (uint8_t)work_current & 0xFF };
   uint8_t frame[6];
   size_t len = build_frame(channel,
                            CODE_SET_WORK_CURRENT,
@@ -1165,9 +1114,8 @@ void set_work_current(uint8_t channel, uint16_t work_current)
   Serial1.flush();
 }
 
-void set_holding_current(uint8_t channel)
-{
-  uint8_t payload[2] = {0};
+void set_holding_current(uint8_t channel) {
+  uint8_t payload[2] = { 0 };
   uint8_t frame[6];
   size_t len = build_frame(channel,
                            CODE_SET_HOLD_CURRENT,
@@ -1178,9 +1126,8 @@ void set_holding_current(uint8_t channel)
   Serial1.flush();
 }
 
-void set_subdivision(uint8_t channel, uint8_t mstep)
-{
-  uint8_t payload[1] = {mstep};
+void set_subdivision(uint8_t channel, uint8_t mstep) {
+  uint8_t payload[1] = { mstep };
   uint8_t frame[6];
   size_t len = build_frame(channel,
                            CODE_SET_SUBDIVISIONS,
@@ -1191,9 +1138,8 @@ void set_subdivision(uint8_t channel, uint8_t mstep)
   Serial1.flush();
 }
 
-void calibrate_encoder(uint8_t channel)
-{
-  uint8_t payload[1] = {0};
+void calibrate_encoder(uint8_t channel) {
+  uint8_t payload[1] = { 0 };
   uint8_t frame[5];
   size_t len = build_frame(channel,
                            CODE_CALIBRATE_ENCODER,
@@ -1208,8 +1154,7 @@ void relative_function_pulses(uint8_t channel,
                               bool direction,
                               uint16_t speed,
                               uint8_t acceleration,
-                              uint32_t pulses)
-{
+                              uint32_t pulses) {
 
   Serial.print("relative_function_pulses(");
   Serial.print(channel);
@@ -1224,13 +1169,14 @@ void relative_function_pulses(uint8_t channel,
   Serial.println(")");
 
   uint8_t payload[7] = {
-      (uint8_t)((speed >> 8) & 0x0F) + (direction ? 0xF0 : 0x00),
-      (uint8_t)(speed & 0xFF),
-      acceleration,
-      (uint8_t)((pulses >> 24) & 0xFF),
-      (uint8_t)((pulses >> 16) & 0xFF),
-      (uint8_t)((pulses >> 8) & 0xFF),
-      (uint8_t)(pulses & 0xFF)};
+    (uint8_t)((speed >> 8) & 0x0F) + (direction ? 0xF0 : 0x00),
+    (uint8_t)(speed & 0xFF),
+    acceleration,
+    (uint8_t)((pulses >> 24) & 0xFF),
+    (uint8_t)((pulses >> 16) & 0xFF),
+    (uint8_t)((pulses >> 8) & 0xFF),
+    (uint8_t)(pulses & 0xFF)
+  };
 
   uint8_t frame[16];
   size_t len = build_frame(channel,
@@ -1242,12 +1188,11 @@ void relative_function_pulses(uint8_t channel,
   Serial1.flush();
 }
 
-void emergency_stop(uint8_t channel)
-{
+void emergency_stop(uint8_t channel) {
   Serial.print("emergency_stop ");
   Serial.println(channel);
 
-  uint8_t payload[7] = {0, 0, 0, 0, 0, 0, 0};
+  uint8_t payload[7] = { 0, 0, 0, 0, 0, 0, 0 };
 
   uint8_t frame[16];
   size_t len = build_frame(channel,
@@ -1267,57 +1212,45 @@ void emergency_stop(uint8_t channel)
 // the last) matches the last byte.  this allows variable‑length replies from
 // the SERVO42D.
 bool waitingForACK(uint8_t *outBuf, size_t &outLen, size_t maxLen = 64,
-                   unsigned long timeout_ms = 3000)
-{
+                   unsigned long timeout_ms = 3000) {
   bool retVal = false;
   unsigned long start = millis();
   uint8_t rxByte;
-  uint8_t rxBuffer[64]; // fixed maximum to avoid overflow
+  uint8_t rxBuffer[64];  // fixed maximum to avoid overflow
   size_t rxCnt = 0;
 
-  while (true)
-  {
-    if (Serial1.available() > 0)
-    {
+  while (true) {
+    if (Serial1.available() > 0) {
       rxByte = Serial1.read();
-      if (rxCnt == 0)
-      {
+      if (rxCnt == 0) {
         // wait for header
-        if (rxByte == 0xFB)
-        {
+        if (rxByte == 0xFB) {
           rxBuffer[rxCnt++] = rxByte;
         }
-      }
-      else
-      {
+      } else {
         // already started reception
-        if (rxCnt < maxLen)
-        {
+        if (rxCnt < maxLen) {
           rxBuffer[rxCnt++] = rxByte;
         }
       }
     }
 
     // check if we have at least header+addr+cmd+crc = 4 bytes
-    if (rxCnt >= 4)
-    {
+    if (rxCnt >= 4) {
       // compute checksum of all bytes except last
       uint8_t crc = checksum_8bit(rxBuffer, rxCnt - 1);
-      if (crc == rxBuffer[rxCnt - 1])
-      {
+      if (crc == rxBuffer[rxCnt - 1]) {
         // valid frame received
         retVal = true;
         break;
       }
       // if checksum failed and we're at maxLen we give up and reset
-      if (rxCnt >= maxLen)
-      {
-        rxCnt = 0; // discard and look for new header
+      if (rxCnt >= maxLen) {
+        rxCnt = 0;  // discard and look for new header
       }
     }
 
-    if (millis() - start > timeout_ms)
-    {
+    if (millis() - start > timeout_ms) {
       // timeout
       retVal = false;
       outLen = 0;
@@ -1327,8 +1260,7 @@ bool waitingForACK(uint8_t *outBuf, size_t &outLen, size_t maxLen = 64,
 
   // copy result to caller buffer
   outLen = rxCnt;
-  if (outLen > 0 && outBuf != nullptr)
-  {
+  if (outLen > 0 && outBuf != nullptr) {
     memcpy(outBuf, rxBuffer, outLen);
   }
 
@@ -1338,8 +1270,7 @@ bool waitingForACK(uint8_t *outBuf, size_t &outLen, size_t maxLen = 64,
   Serial.print("Recv: ");
   Serial.print(outLen);
   Serial.print(", data: ");
-  for (size_t i = 0; i < outLen; i++)
-  {
+  for (size_t i = 0; i < outLen; i++) {
     if (rxBuffer[i] < 0x10)
       Serial.print("0");
     Serial.print(rxBuffer[i], HEX);
@@ -1350,15 +1281,13 @@ bool waitingForACK(uint8_t *outBuf, size_t &outLen, size_t maxLen = 64,
   return retVal;
 }
 
-void setupHardware()
-{
+void setupHardware() {
   // set pins as output
 
-  Serial1.begin(SERVO_BAUD, SERIAL_8N1, 1, 2); // UART to MKS SERVO42D (pins 44=TX, 43=RX)
+  Serial1.begin(SERVO_BAUD, SERIAL_8N1, 1, 2);  // UART to MKS SERVO42D (pins 44=TX, 43=RX)
 }
 
-void setupWifi()
-{
+void setupWifi() {
 
   char ssid[33];
   char password[65];
@@ -1369,19 +1298,16 @@ void setupWifi()
 
   connect_ok = loadWifiCredentials(ssid, password);
 
-  if (connect_ok == NO_ERROR)
-  {
+  if (connect_ok == NO_ERROR) {
     WiFi.mode(WIFI_STA);
     WiFi.begin(ssid, password);
 
-    while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < wifiTimeout)
-    {
+    while (WiFi.status() != WL_CONNECTED && millis() - startAttemptTime < wifiTimeout) {
       Serial.print('.');
       delay(1000);
     }
     Serial.print('\n');
-    if (WiFi.status() == WL_CONNECTED)
-    {
+    if (WiFi.status() == WL_CONNECTED) {
       Serial.printf("WIFI connected successful to %s\n", ssid);
       inAPMode = false;
       return;
@@ -1393,45 +1319,39 @@ void setupWifi()
   Serial.printf("Could not connect to WIFI, create AP %s\n", AP_SSID);
 }
 
-void setupTime()
-{
+void setupTime() {
   bool ntpSuccess = false;
   bool timeout_rtc = false;
 
   Wire.begin(21, 22);
 
-  if (!rtc.begin())
-  {
+  if (!rtc.begin()) {
     Serial.println("Couldn't find RTC");
     timeout_rtc = true;
   }
 
-  if (WiFi.status() == WL_CONNECTED)
-  {
+  if (WiFi.status() == WL_CONNECTED) {
     configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
     struct tm timeinfo;
-    if (getLocalTime(&timeinfo))
-    {
+    if (getLocalTime(&timeinfo)) {
       Serial.println("NTP time acquired");
       ntpSuccess = true;
 
-      if (!timeout_rtc)
-      {
+      if (!timeout_rtc) {
         // Update DS3231 with NTP time
         rtc.adjust(DateTime(
-            timeinfo.tm_year + 1900,
-            timeinfo.tm_mon + 1,
-            timeinfo.tm_mday,
-            timeinfo.tm_hour,
-            timeinfo.tm_min,
-            timeinfo.tm_sec));
+          timeinfo.tm_year + 1900,
+          timeinfo.tm_mon + 1,
+          timeinfo.tm_mday,
+          timeinfo.tm_hour,
+          timeinfo.tm_min,
+          timeinfo.tm_sec));
       }
     }
   }
 
   // If NTP failed, get time from DS3231
-  if (!ntpSuccess)
-  {
+  if (!ntpSuccess) {
     Serial.println("Using DS3231 time");
     DateTime now = rtc.now();
     struct tm tm;
@@ -1443,13 +1363,12 @@ void setupTime()
     tm.tm_sec = now.second();
     tm.tm_isdst = -1;
     time_t t = mktime(&tm);
-    struct timeval now_tv = {.tv_sec = t};
+    struct timeval now_tv = { .tv_sec = t };
     settimeofday(&now_tv, NULL);
   }
 }
 
-void MotorDriverTask(void *param)
-{
+void MotorDriverTask(void *param) {
   Serial.println("Start MotorDriverTask");
 
   struct tm timeinfo;
@@ -1476,13 +1395,12 @@ void MotorDriverTask(void *param)
 
   uint8_t channel = 0;
 
-  for (channel = 1; channel <= NUM_CHANNELS; channel++)
-  {
+  for (channel = 1; channel <= NUM_CHANNELS; channel++) {
     read_version(channel);
     read_all_param(channel);
     screen_off(channel);
     set_work_mode(channel, WORK_MODE_SR_CLOSE);
-    set_work_current(channel, WORK_CURRENT[channel-1]);
+    set_work_current(channel, WORK_CURRENT[channel - 1]);
     set_holding_current(channel);
     set_subdivision(channel, PULSES_PER_REVOLUTION / 200);
 
@@ -1490,14 +1408,11 @@ void MotorDriverTask(void *param)
     esp_task_wdt_reset_user(MotorDriverTaskWatchdog);
   }
 
-  for (;;)
-  {
+  for (;;) {
     currentMillis = millis();
 
-    if (currentMillis - previousMillis >= interval)
-    {
-      if (getLocalTime(&timeinfo, 10000))
-      {
+    if (currentMillis - previousMillis >= interval) {
+      if (getLocalTime(&timeinfo, 10000)) {
         previousMillis = currentMillis;
 
         sprintf(buff, "%02d:%02d:%02d %02d/%02d/%04d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec, timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year + 1900);
@@ -1507,16 +1422,14 @@ void MotorDriverTask(void *param)
         time_t now_epoch = mktime(&timeinfo);
         time_t last_epoch = mktime(&last_checked_time);
 
-        for (channel = 0; channel < NUM_CHANNELS; channel++)
-        {
+        for (channel = 0; channel < NUM_CHANNELS; channel++) {
 
           // skip channel if checksum is wrong or channel is not calibrated yet
           if (!is_channel_valid(channel))
             continue;
-          if (dosingData[channel].factor == 0)
+          if (dosingData[channel].factor <= 0)
             continue;
-          for (uint8_t i = 0; i < NUM_DOSE_SETTINGS; i++)
-          {
+          for (uint8_t i = 0; i < NUM_DOSE_SETTINGS; i++) {
             // skip if dosingData are invalid (hour/minute == 0xFF)
             bool doseOnMonday = dosingData[channel].dose[i].monday;
             bool doseOnTuesday = dosingData[channel].dose[i].tuesday;
@@ -1526,8 +1439,7 @@ void MotorDriverTask(void *param)
             bool doseOnSaturday = dosingData[channel].dose[i].saturday;
             bool doseOnSunday = dosingData[channel].dose[i].sunday;
 
-            if ((dayOfWeek == SUNDAY && doseOnSunday) || (dayOfWeek == MONDAY && doseOnMonday) || (dayOfWeek == TUESDAY && doseOnTuesday) || (dayOfWeek == WEDNESDAY && doseOnWednesday) || (dayOfWeek == THURSDAY && doseOnThursday) || (dayOfWeek == FRIDAY && doseOnFriday) || (dayOfWeek == SATURDAY && doseOnSaturday))
-            {
+            if ((dayOfWeek == SUNDAY && doseOnSunday) || (dayOfWeek == MONDAY && doseOnMonday) || (dayOfWeek == TUESDAY && doseOnTuesday) || (dayOfWeek == WEDNESDAY && doseOnWednesday) || (dayOfWeek == THURSDAY && doseOnThursday) || (dayOfWeek == FRIDAY && doseOnFriday) || (dayOfWeek == SATURDAY && doseOnSaturday)) {
               hour = (uint32_t)dosingData[channel].dose[i].hour;
               minute = (uint32_t)dosingData[channel].dose[i].minute;
 
@@ -1543,15 +1455,22 @@ void MotorDriverTask(void *param)
 
               time_t scheduled_epoch = mktime(&scheduled_tm);
 
-              if (last_epoch < scheduled_epoch && scheduled_epoch <= now_epoch)
-              {
+              if (last_epoch < scheduled_epoch && scheduled_epoch <= now_epoch) {
                 volume = dosingData[channel].dose[i].volume_ul;
                 if (volume == 0xFFFFFFFF)
-                  continue; // default value from EEPROM
+                  continue;  // default value from EEPROM
+                
+                // Check if calibration factor is valid
+                if (dosingData[channel].factor <= 0) {
+                  Serial.printf("ERROR: Channel %d has invalid calibration factor (%.5f), skipping dose\n", 
+                                channel + 1, dosingData[channel].factor);
+                  continue;
+                }
 
                 Serial.println("Now I dose");
 
-                uint32_t stepsPerDose = (uint32_t)volume * PULSES_PER_REVOLUTION / dosingData[channel].factor;
+                double steps_d = (double)volume * (double)PULSES_PER_REVOLUTION / (double)dosingData[channel].factor;
+                uint32_t stepsPerDose = (uint32_t)(steps_d + 0.5);
 
                 relative_function_pulses(channel + 1, true, MAX_SPEED[channel], ACCELERATION, stepsPerDose);
 
@@ -1562,9 +1481,7 @@ void MotorDriverTask(void *param)
           }
         }
         last_checked_time = timeinfo;
-      }
-      else
-      {
+      } else {
         Serial.println("Error getting localtime");
       }
     }
@@ -1575,41 +1492,36 @@ void MotorDriverTask(void *param)
   }
 }
 
-void serialReaderTask(void *param)
-{
+void serialReaderTask(void *param) {
   uint8_t buf[64];
   size_t len = 0;
 
-  for (;;)
-  {
-    if (waitingForACK(buf, len))
-    {
+  for (;;) {
+    if (waitingForACK(buf, len)) {
       // frame stored in buf with length len; additional processing can go here
     }
     delay(500);
   }
 }
 
-void WebServerTask(void *param)
-{
+void WebServerTask(void *param) {
   Serial.println("Start WebServerTask");
 
   ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
 
-  server.on("/", HTTP_GET, []()
-            {
+  server.on("/", HTTP_GET, []() {
     server.sendHeader("Connection", "close");
-    server.send(200, "text/html", index_html); });
+    server.send(200, "text/html", index_html);
+  });
 
   // Request for the latest sensor readings
-  server.on("/lastdosetime", HTTP_GET, []()
-            {
+  server.on("/lastdosetime", HTTP_GET, []() {
     String json = getLastDoseTime();
     Serial.println(json);
-    server.send(200, "application/json", json); });
+    server.send(200, "application/json", json);
+  });
 
-  server.on("/getdosescheduling", HTTP_POST, []()
-            {
+  server.on("/getdosescheduling", HTTP_POST, []() {
     if (server.hasArg("plain")) {
 
       String body = server.arg("plain");
@@ -1633,16 +1545,16 @@ void WebServerTask(void *param)
 
     } else {
       server.send(400, "text/plain", "No JSON body");
-    } });
+    }
+  });
 
-  server.on("/getcalibration", HTTP_GET, []()
-            {
+  server.on("/getcalibration", HTTP_GET, []() {
     String json = getCalibrationData();
     Serial.println(json);
-    server.send(200, "application/json", json); });
+    server.send(200, "application/json", json);
+  });
 
-  server.on("/setcalibrationdata", HTTP_POST, []()
-            {
+  server.on("/setcalibrationdata", HTTP_POST, []() {
     if (server.hasArg("plain")) {
 
       String body = server.arg("plain");
@@ -1654,26 +1566,29 @@ void WebServerTask(void *param)
         return;
       }
 
-      bool bValidData = 0;
-      for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
-        String strIdxChannel = "ch" + String(idxChannel + 1, DEC);
-
-        if (doc.hasOwnProperty(strIdxChannel)) {
-          uint32_t calibrationVolumeMlPerMinute = (uint32_t)doc[strIdxChannel];
-          dosingData[idxChannel].factor = calibrationVolumeMlPerMinute / 25;  // Rotations per calibration
-          write_eeprom_data();
+      for (int channel = 0; channel < NUM_CHANNELS; channel++) {
+        String strchannel = "ch" + String(channel + 1, DEC);
+        if (doc.hasOwnProperty(strchannel)) {
+          // JSONVar does not convert directly to float; use double first
+          double calibrationVolumeUlPerRotation = (double)doc[strchannel];
+          dosingData[channel].factor = (float)(calibrationVolumeUlPerRotation / 25.0);  // rotations per calibration
+          Serial.printf("calibration ch%d = %.3f ul/rotation -> factor %.5f\n", channel + 1,
+                        calibrationVolumeUlPerRotation,
+                        (double)dosingData[channel].factor);
         } else {
-          server.send(400, "text/plain", "Missing channel" + strIdxChannel);
+          server.send(400, "text/plain", "Missing channel" + strchannel);
           return;
         }
+        dosingData[channel].checksum = calculate_channel_checksum(&dosingData[channel]);
       }
-      server.send(200, "text/plain", "/");
+      write_eeprom_data();
+      server.send(200, "text/plain", "set calibration data successful");
     } else {
       server.send(400, "text/plain", "failed parse json");
-    } });
+    }
+  });
 
-  server.on("/set_wifi", HTTP_POST, []()
-            {
+  server.on("/set_wifi", HTTP_POST, []() {
     if (server.hasArg("ssid") && server.hasArg("password")) {
       // overwrite EEPROM
       writeWifiCredentials(server.arg("ssid"), server.arg("password"));
@@ -1682,41 +1597,50 @@ void WebServerTask(void *param)
       esp_restart();
     } else {
       server.send(200, "text/plain", "WiFi settings update failed TODO");
-    } });
+    }
+  });
 
-  server.on("/singleshot", HTTP_POST, []()
-            {
+  server.on("/singleshot", HTTP_POST, []() {
     if (server.hasArg("channel") && server.hasArg("volume")) {
       uint8_t channel = (uint8_t)server.arg("channel").toInt();
       uint32_t single_shot_volume = (uint32_t)server.arg("volume").toInt();
-      uint32_t stepsPerDose = (uint32_t)single_shot_volume * PULSES_PER_REVOLUTION / dosingData[channel].factor;
+      
+      // Check if calibration factor is valid
+      if (dosingData[channel - 1].factor <= 0) {
+        Serial.printf("ERROR: Channel %u has invalid calibration factor (%.5f)\n", 
+                      channel, dosingData[channel - 1].factor);
+        server.send(400, "text/plain", "Channel calibration invalid");
+        return;
+      }
+      
+      double steps_d = (double)single_shot_volume * (double)PULSES_PER_REVOLUTION / (double)dosingData[channel - 1].factor;
+      uint32_t stepsPerDose = (uint32_t)(steps_d + 0.5);
 
-      relative_function_pulses(channel, true, MAX_SPEED[channel-1], ACCELERATION, stepsPerDose);
-
+      relative_function_pulses(channel, true, MAX_SPEED[channel - 1], ACCELERATION, stepsPerDose);
 
       Serial.printf("Dose %u ml on channel: %u\n", single_shot_volume, channel);
     }
-    server.send(200, "text/plain", "Command received"); });
+    server.send(200, "text/plain", "Command received");
+  });
 
-  server.on("/calibrate_servo_driver", HTTP_POST, []()
-            {
+  server.on("/calibrate_servo_driver", HTTP_POST, []() {
     if (server.hasArg("channel")) {
       uint8_t channel = (uint8_t)server.arg("channel").toInt();
 
       calibrate_encoder(channel);
       Serial.printf("Calibration started for channel %d\n", channel);
     }
-    server.send(200, "text/plain", "Command received"); });
+    server.send(200, "text/plain", "Command received");
+  });
 
-  server.on("/back2bottle", HTTP_POST, []()
-            {
-    for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
-      relative_function_pulses(idxChannel + 1, false, MAX_SPEED[idxChannel], ACCELERATION, PULSES_PER_REVOLUTION * 50);
+  server.on("/back2bottle", HTTP_POST, []() {
+    for (int channel = 0; channel < NUM_CHANNELS; channel++) {
+      relative_function_pulses(channel + 1, false, MAX_SPEED[channel], ACCELERATION, PULSES_PER_REVOLUTION * 50);
     }
-    server.send(200, "text/plain", "Command received"); });
+    server.send(200, "text/plain", "Command received");
+  });
 
-  server.on("/flush", HTTP_POST, []()
-            {
+  server.on("/flush", HTTP_POST, []() {
     if (server.hasArg("plain")) {
 
       String body = server.arg("plain");
@@ -1738,16 +1662,16 @@ void WebServerTask(void *param)
 
       uint8_t requestedChannel = (int)doc["channel"];
       if ((bool)doc["state"]) {
-        relative_function_pulses(requestedChannel, true, MAX_SPEED[requestedChannel-1], ACCELERATION, PULSES_PER_REVOLUTION * 25);
+        relative_function_pulses(requestedChannel, true, MAX_SPEED[requestedChannel - 1], ACCELERATION, PULSES_PER_REVOLUTION * 25);
       } else {
         emergency_stop(requestedChannel);
       }
     }
 
-    server.send(200, "text/plain", "Command received"); });
+    server.send(200, "text/plain", "Command received");
+  });
 
-  server.on("/setchannelschedulingdata", HTTP_POST, []()
-            {
+  server.on("/setchannelschedulingdata", HTTP_POST, []() {
     Serial.println("setchannelschedulingdata");
 
     if (server.hasArg("plain")) {
@@ -1793,14 +1717,14 @@ void WebServerTask(void *param)
       server.send(200, "text/plain", "/");
     } else {
       server.send(200, "text/plain", "No json received");
-    } });
+    }
+  });
 
-  server.on("/get_serial_log", HTTP_GET, []()
-            {
+  server.on("/get_serial_log", HTTP_GET, []() {
     JSONVar logData;
     int start_idx = (frame_buffer_count < FRAME_BUFFER_SIZE) ? 0 : frame_buffer_head;
     int count = 0;
-    
+
     for (int i = 0; i < frame_buffer_count && count < FRAME_BUFFER_SIZE; i++) {
       int idx = (start_idx + i) % FRAME_BUFFER_SIZE;
       char frameStr[256] = "";
@@ -1830,14 +1754,14 @@ void WebServerTask(void *param)
       logData[count]["length"] = (int)frame_buffer[idx].length;
       count++;
     }
-    
+
     String jsonString = JSON.stringify(logData);
-    server.send(200, "application/json", jsonString); });
+    server.send(200, "application/json", jsonString);
+  });
 
   // Start server
   server.begin();
-  for (;;)
-  {
+  for (;;) {
     server.handleClient();
     ArduinoOTA.handle();
     esp_task_wdt_reset();
@@ -1845,8 +1769,7 @@ void WebServerTask(void *param)
   }
 }
 
-void updateOTA()
-{
+void updateOTA() {
 
   // Hostname defaults to esp8266-[ChipID]
   ArduinoOTA.setHostname("libredoser");
@@ -1856,8 +1779,7 @@ void updateOTA()
   // MD5(admin) = 21232f297a57a5a743894a0e4a801fc3
   ArduinoOTA.setPasswordHash("21232f297a57a5a743894a0e4a801fc3");
 
-  ArduinoOTA.onStart([]()
-                     {
+  ArduinoOTA.onStart([]() {
     String type;
     if (ArduinoOTA.getCommand() == U_FLASH) {
       type = "sketch";
@@ -1866,13 +1788,15 @@ void updateOTA()
     }
 
     // NOTE: if updating FS this would be the place to unmount FS using FS.end()
-    Serial.println("Start updating " + type); });
-  ArduinoOTA.onEnd([]()
-                   { Serial.println("\nEnd"); });
-  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total)
-                        { Serial.printf("Progress: %u%%\r", (progress / (total / 100))); });
-  ArduinoOTA.onError([](ota_error_t error)
-                     {
+    Serial.println("Start updating " + type);
+  });
+  ArduinoOTA.onEnd([]() {
+    Serial.println("\nEnd");
+  });
+  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+    Serial.printf("Progress: %u%%\r", (progress / (total / 100)));
+  });
+  ArduinoOTA.onError([](ota_error_t error) {
     Serial.printf("Error[%u]: ", error);
     if (error == OTA_AUTH_ERROR) {
       Serial.println("Auth Failed");
@@ -1884,23 +1808,20 @@ void updateOTA()
       Serial.println("Receive Failed");
     } else if (error == OTA_END_ERROR) {
       Serial.println("End Failed");
-    } });
+    }
+  });
   ArduinoOTA.begin();
   Serial.println("OTA update handler ready");
 }
 
-void setup()
-{
+void setup() {
   Serial.begin(115200);
 
   setupHardware();
 
-  if (!EEPROM.begin(EEPROM_SIZE))
-  {
+  if (!EEPROM.begin(EEPROM_SIZE)) {
     Serial.println("EEPROM failed to initialise");
-  }
-  else
-  {
+  } else {
     Serial.println("EEPROM initialised");
   }
   setupWifi();
@@ -1909,9 +1830,9 @@ void setup()
   updateOTA();
 
   esp_task_wdt_config_t twdt_config = {
-      .timeout_ms = 120000,
-      .idle_core_mask = (1 << 2) - 1, // Bitmask of all cores
-      .trigger_panic = true,
+    .timeout_ms = 120000,
+    .idle_core_mask = (1 << 2) - 1,  // Bitmask of all cores
+    .trigger_panic = true,
   };
   esp_task_wdt_reconfigure(&twdt_config);
 
@@ -1923,35 +1844,34 @@ void setup()
   ESP_ERROR_CHECK(esp_task_wdt_add_user("WebServerTask", &WebTaskWatchdog));
 
   xTaskCreatePinnedToCore(
-      MotorDriverTask,        // Function to implement the task
-      "MotorDriver",          // Name of the task
-      4096,                   // Stack size in words
-      NULL,                   // Task input parameter
-      1,                      // Priority of the task
-      &MotorDriverTaskHandle, // Task handle.
-      0);                     // Core where the task should run
+    MotorDriverTask,         // Function to implement the task
+    "MotorDriver",           // Name of the task
+    4096,                    // Stack size in words
+    NULL,                    // Task input parameter
+    1,                       // Priority of the task
+    &MotorDriverTaskHandle,  // Task handle.
+    0);                      // Core where the task should run
 
   xTaskCreatePinnedToCore(
-      serialReaderTask,        // Function to implement the task
-      "SerialReader",          // Name of the task
-      4096,                    // Stack size in words
-      NULL,                    // Task input parameter
-      2,                       // Priority of the task
-      &serialReaderTaskHandle, // Task handle.
-      0);                      // Core where the task should run
+    serialReaderTask,         // Function to implement the task
+    "SerialReader",           // Name of the task
+    4096,                     // Stack size in words
+    NULL,                     // Task input parameter
+    2,                        // Priority of the task
+    &serialReaderTaskHandle,  // Task handle.
+    0);                       // Core where the task should run
 
   xTaskCreatePinnedToCore(
-      WebServerTask,  // Function to implement the task
-      "Webserver",    // Name of the task
-      16000,          // Stack size in words
-      NULL,           // Task input parameter
-      2,              // Priority of the task
-      &WebTaskHandle, // Task handle.
-      1);             // Core where the task should run
+    WebServerTask,   // Function to implement the task
+    "Webserver",     // Name of the task
+    16000,           // Stack size in words
+    NULL,            // Task input parameter
+    2,               // Priority of the task
+    &WebTaskHandle,  // Task handle.
+    1);              // Core where the task should run
 }
 
-void loop()
-{
+void loop() {
   esp_task_wdt_reset();
   delay(10);
 }
