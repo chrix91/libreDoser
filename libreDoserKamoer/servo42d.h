@@ -4,8 +4,8 @@ const int SERVO_BAUD = 38400;
 const int PULSES_PER_REVOLUTION = 3200;
 const int REVOLUTIONS_PER_FLUSH = 25;
 const int ACCELERATION = 128;
-const int MAX_SPEED[7] = {350, 350, 350, 300, 300, 300, 120};
-const int WORK_CURRENT[7] = {800, 800, 800, 600, 600, 600, 200};
+const int MAX_SPEED[7] = {120, 120, 120, 60, 60, 60, 120};
+const int WORK_CURRENT[7] = {1000, 1000, 1000, 600, 600, 600, 200};
 
 // ================= Read-only commands =================
 const uint8_t CODE_READ_ENCODER_MULTI_TURN = 0x30;
@@ -20,6 +20,7 @@ const uint8_t CODE_CALIBRATE_ENCODER = 0x80;
 const uint8_t CODE_SET_WORK_MODE = 0x82;
 const uint8_t WORK_MODE_SR_OPEN = 0x03;
 const uint8_t WORK_MODE_SR_CLOSE = 0x04;
+const uint8_t WORK_MODE_SR_vFOC = 0x05;
 const uint8_t CODE_SET_WORK_CURRENT = 0x83;
 const uint8_t CODE_SET_SUBDIVISIONS = 0x84;
 const uint8_t CODE_AUTOMATIC_SCREEN_OFF = 0x87;
@@ -48,6 +49,7 @@ const uint8_t CODE_WRITE_ALL_PARAMS = 0x46;
 const uint8_t CODE_IAP_CONTROL = 0x50;
 
 // ================= Motion commands =================
+const uint8_t CODE_MOTOR_ENABLE_STATE = 0xF3;
 const uint8_t CODE_SPEED_MODE_RUN = 0xF6;
 const uint8_t CODE_EMERGENCY_STOP = 0xF7;
 

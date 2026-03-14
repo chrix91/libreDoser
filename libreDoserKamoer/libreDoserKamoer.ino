@@ -1205,6 +1205,23 @@ void emergency_stop(uint8_t channel) {
   Serial1.flush();
 }
 
+void enable_motor(uint8_t channel, bool state) {
+  Serial.print("emergency_stop ");
+  Serial.println(channel);
+
+  uint8_t payload[1] = { (uint8_t)state };
+
+  uint8_t frame[16];
+  size_t len = build_frame(channel,
+                           CODE_MOTOR_ENABLE_STATE,
+                           payload,
+                           1,
+                           frame);
+
+  Serial1.write(frame, len);
+  Serial1.flush();
+}
+
 // read a complete response frame from Serial1 and return its length
 // the protocol uses 0xFB as the header byte, followed by address, command, any
 // payload bytes and finally a 1‑byte CRC (8‑bit sum).  there is no explicit
@@ -1262,6 +1279,12 @@ bool waitingForACK(uint8_t *outBuf, size_t &outLen, size_t maxLen = 64,
   outLen = rxCnt;
   if (outLen > 0 && outBuf != nullptr) {
     memcpy(outBuf, rxBuffer, outLen);
+  }
+
+  // Disable after finished
+  if (rxBuffer[0] == 0xFB && rxBuffer[2] == CODE_POSITION_MODE && rxBuffer[3] == 0x02){
+    uint8_t channel = rxBuffer[1];
+    enable_motor(channel, false);
   }
 
   // Buffer the frame with timestamp
@@ -1397,12 +1420,38 @@ void MotorDriverTask(void *param) {
 
   for (channel = 1; channel <= NUM_CHANNELS; channel++) {
     read_version(channel);
+
+    delay(100);
+
+
     read_all_param(channel);
+
+    delay(100);
+
+
     screen_off(channel);
+
+    delay(100);
+
+
     set_work_mode(channel, WORK_MODE_SR_CLOSE);
+
+    delay(100);
+
+
     set_work_current(channel, WORK_CURRENT[channel - 1]);
+
+    delay(100);
+
     set_holding_current(channel);
+
+    delay(100);
+
     set_subdivision(channel, PULSES_PER_REVOLUTION / 200);
+
+    delay(100);
+
+    enable_motor(channel, false);
 
     esp_task_wdt_reset();
     esp_task_wdt_reset_user(MotorDriverTaskWatchdog);
@@ -1459,20 +1508,24 @@ void MotorDriverTask(void *param) {
                 volume = dosingData[channel].dose[i].volume_ul;
                 if (volume == 0xFFFFFFFF)
                   continue;  // default value from EEPROM
-                
+
                 // Check if calibration factor is valid
                 if (dosingData[channel].factor <= 0) {
-                  Serial.printf("ERROR: Channel %d has invalid calibration factor (%.5f), skipping dose\n", 
+                  Serial.printf("ERROR: Channel %d has invalid calibration factor (%.5f), skipping dose\n",
                                 channel + 1, dosingData[channel].factor);
                   continue;
                 }
 
                 Serial.println("Now I dose");
 
+
+                enable_motor(channel, true);
+                delay(100);
+
                 double steps_d = (double)volume * (double)PULSES_PER_REVOLUTION / (double)dosingData[channel].factor;
                 uint32_t stepsPerDose = (uint32_t)(steps_d + 0.5);
 
-                relative_function_pulses(channel + 1, true, MAX_SPEED[channel], ACCELERATION, stepsPerDose);
+                relative_function_pulses(channel + 1, false, MAX_SPEED[channel], ACCELERATION, stepsPerDose);
 
                 dosingData[channel].lastDoseTime = timeinfo;
                 write_eeprom_data();
@@ -1604,19 +1657,22 @@ void WebServerTask(void *param) {
     if (server.hasArg("channel") && server.hasArg("volume")) {
       uint8_t channel = (uint8_t)server.arg("channel").toInt();
       uint32_t single_shot_volume = (uint32_t)server.arg("volume").toInt();
-      
+
       // Check if calibration factor is valid
       if (dosingData[channel - 1].factor <= 0) {
-        Serial.printf("ERROR: Channel %u has invalid calibration factor (%.5f)\n", 
+        Serial.printf("ERROR: Channel %u has invalid calibration factor (%.5f)\n",
                       channel, dosingData[channel - 1].factor);
         server.send(400, "text/plain", "Channel calibration invalid");
         return;
       }
-      
+
+      enable_motor(channel, true);
+      delay(100);
+
       double steps_d = (double)single_shot_volume * (double)PULSES_PER_REVOLUTION / (double)dosingData[channel - 1].factor;
       uint32_t stepsPerDose = (uint32_t)(steps_d + 0.5);
 
-      relative_function_pulses(channel, true, MAX_SPEED[channel - 1], ACCELERATION, stepsPerDose);
+      relative_function_pulses(channel, false, MAX_SPEED[channel - 1], ACCELERATION, stepsPerDose);
 
       Serial.printf("Dose %u ml on channel: %u\n", single_shot_volume, channel);
     }
@@ -1634,8 +1690,13 @@ void WebServerTask(void *param) {
   });
 
   server.on("/back2bottle", HTTP_POST, []() {
+    
     for (int channel = 0; channel < NUM_CHANNELS; channel++) {
-      relative_function_pulses(channel + 1, false, MAX_SPEED[channel], ACCELERATION, PULSES_PER_REVOLUTION * 50);
+      
+      enable_motor(channel, true);
+      delay(100);
+      relative_function_pulses(channel + 1, true, MAX_SPEED[channel], ACCELERATION, PULSES_PER_REVOLUTION * 50);
+      delay(100);
     }
     server.send(200, "text/plain", "Command received");
   });
@@ -1662,9 +1723,13 @@ void WebServerTask(void *param) {
 
       uint8_t requestedChannel = (int)doc["channel"];
       if ((bool)doc["state"]) {
-        relative_function_pulses(requestedChannel, true, MAX_SPEED[requestedChannel - 1], ACCELERATION, PULSES_PER_REVOLUTION * 25);
+        enable_motor(requestedChannel, true);
+        delay(100);
+        relative_function_pulses(requestedChannel, false, MAX_SPEED[requestedChannel - 1], ACCELERATION, PULSES_PER_REVOLUTION * 25);
       } else {
         emergency_stop(requestedChannel);
+        delay(100);
+        enable_motor(requestedChannel, false);
       }
     }
 
