@@ -83,11 +83,15 @@ const char index_html[] PROGMEM = R"rawliteral(
 		/* Navigation tabs */
 		.tab {
 			display: flex;
+			flex-wrap: wrap;
+			gap: 4px;
 			background: #016064; /* deep teal */
 			box-shadow: 0 2px 4px rgba(0,0,0,.2);
+			overflow-x: auto;
 		}
 
 		.tab button {
+			flex: 1 0 auto;
 			padding: 12px 18px;
 			border: none;
 			background: none;
@@ -95,10 +99,33 @@ const char index_html[] PROGMEM = R"rawliteral(
 			cursor: pointer;
 			font-size: 16px;
 			transition: background .3s, color .3s;
+			white-space: nowrap;
 		}
 
 		.tab button:hover {
 			background: rgba(255,229,217,0.2);
+		}
+
+		@media (max-width: 650px) {
+			.tab button {
+				padding: 10px 12px;
+				font-size: 14px;
+			}
+
+			.tabcontent {
+				padding: 12px;
+			}
+
+			input[type="number"], input[type="time"], input[type="text"], input[type="password"] {
+				width: 100%;
+				box-sizing: border-box;
+			}
+
+			table {
+				width: 100%;
+				display: block;
+				overflow-x: auto;
+			}
 		}
 
 		.tab button.active {
