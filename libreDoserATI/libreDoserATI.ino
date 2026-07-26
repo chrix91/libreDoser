@@ -521,10 +521,20 @@ function sendFlushState(buttonId, state) {
 void load_eeprom_data() {
 
   Serial.println("Read EEPROM ");
-  // TODO check if valid data are there
   uint8_t* ptrDosingData = (uint8_t*)&dosingData;
-  for (uint16_t address = 0; address < NUM_CHANNELS * sizeof(struct ChannelData); address++) {
+  uint16_t dataSize = NUM_CHANNELS * sizeof(struct ChannelData);
+  for (uint16_t address = 0; address < dataSize; address++) {
     ptrDosingData[address] = EEPROM.read(address);
+  }
+  // Basic validation: detect empty EEPROM (all 0xFF) and initialize if so
+  bool all_ff = true;
+  for (uint16_t i = 0; i < dataSize; i++) {
+    if (ptrDosingData[i] != 0xFF) { all_ff = false; break; }
+  }
+  if (all_ff) {
+    Serial.println("EEPROM appears empty, initializing dosingData to zeros");
+    memset(&dosingData, 0, sizeof(dosingData));
+    write_eeprom_data();
   }
 }
 
@@ -576,7 +586,8 @@ int loadWifiCredentials(char* ssid, char* password) {
     }
     password[64] = '\0';
   }
-  Serial.printf("Read WIFI credentials from EEPROM: SSID: \"%s\", password \"%s\"\n", ssid, password);
+  // Avoid printing plaintext WiFi password to logs
+  Serial.printf("Read WIFI credentials from EEPROM: SSID: \"%s\"\n", ssid);
   return connect_ok;
 }
 
@@ -587,7 +598,7 @@ String getLastDoseTime() {
   for (uint8_t idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
 
     //Updated now.day to now.date
-    sprintf(buf1, "%02d:%02d:%02d %02d/%02d/%04d", dosingData[idxChannel].lastDoseTime.tm_hour, dosingData[idxChannel].lastDoseTime.tm_min, dosingData[idxChannel].lastDoseTime.tm_sec, dosingData[idxChannel].lastDoseTime.tm_mday, dosingData[idxChannel].lastDoseTime.tm_mon + 1, dosingData[idxChannel].lastDoseTime.tm_year + 1900);
+    snprintf(buf1, sizeof(buf1), "%02d:%02d:%02d %02d/%02d/%04d", dosingData[idxChannel].lastDoseTime.tm_hour, dosingData[idxChannel].lastDoseTime.tm_min, dosingData[idxChannel].lastDoseTime.tm_sec, dosingData[idxChannel].lastDoseTime.tm_mday, dosingData[idxChannel].lastDoseTime.tm_mon + 1, dosingData[idxChannel].lastDoseTime.tm_year + 1900);
     status["lastDoseTimeChannel" + String(idxChannel + 1)] = buf1;
   }
   return JSON.stringify(status);
@@ -597,7 +608,7 @@ String getSchedulerData(uint8_t requestedChannel) {
   Serial.print("Start getSchedulerData channel ");
   Serial.println(requestedChannel + 1);
   JSONVar schedulerData;
-  char timebuf[5];
+  char timebuf[6];
 
   for (uint8_t idxScheduling = 0; idxScheduling < NUM_DOSE_SETTINGS; idxScheduling++) {
     schedulerData[idxScheduling]["monday"] = dosingData[requestedChannel].dose[idxScheduling] >> 11 & 0x1;
@@ -608,7 +619,7 @@ String getSchedulerData(uint8_t requestedChannel) {
     schedulerData[idxScheduling]["saturday"] = dosingData[requestedChannel].dose[idxScheduling] >> 16 & 0x1;
     schedulerData[idxScheduling]["sunday"] = dosingData[requestedChannel].dose[idxScheduling] >> 17 & 0x1;
 
-    sprintf(timebuf, "%02d:%02d", dosingData[requestedChannel].dose[idxScheduling] >> 6 & 0x1F, dosingData[requestedChannel].dose[idxScheduling] & 0x3F);
+    snprintf(timebuf, sizeof(timebuf), "%02d:%02d", dosingData[requestedChannel].dose[idxScheduling] >> 6 & 0x1F, dosingData[requestedChannel].dose[idxScheduling] & 0x3F);
     schedulerData[idxScheduling]["time"] = timebuf;
     schedulerData[idxScheduling]["volume"] = dosingData[requestedChannel].dose[idxScheduling] >> 18;
   }
@@ -703,7 +714,7 @@ void MotorDriverTask(void* param) {
           if (currentMillis - previousMillis >= interval) {
             previousMillis = currentMillis;
 
-            sprintf(buff, "%02d:%02d:%02d %02d/%02d/%04d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec, timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year + 1900);
+            snprintf(buff, sizeof(buff), "%02d:%02d:%02d %02d/%02d/%04d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec, timeinfo.tm_mday, timeinfo.tm_mon + 1, timeinfo.tm_year + 1900);
             Serial.println(buff);
             int dayOfWeek = timeinfo.tm_wday;
 
@@ -834,10 +845,14 @@ void WebServerTask(void* param) {
 
   server.on("/getdosescheduling", HTTP_GET, []() {
     if (server.hasArg("channel")) {
-      uint8_t requestedChannel = (uint8_t)server.arg("channel").toInt();
-      String json = getSchedulerData(requestedChannel - 1);
-      server.send(200, "application/json", json);
-    } else {
+        int requestedChannel = server.arg("channel").toInt();
+        if (requestedChannel < 1 || requestedChannel > NUM_CHANNELS) {
+          server.send(400, "application/json", String("{\"error\":\"invalid channel\"}"));
+        } else {
+          String json = getSchedulerData((uint8_t)(requestedChannel - 1));
+          server.send(200, "application/json", json);
+        }
+      } else {
       server.send(200, "text/plain", "No channel received");
     }
   });
