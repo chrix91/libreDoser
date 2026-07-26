@@ -1,8 +1,9 @@
 #include <esp_task_wdt.h>
 #include <WiFi.h>
 #include <AsyncTCP.h>
+#include <ESPAsyncWebServer.h>
 
-#include <WebServer.h>
+
 #include "time.h"
 #include <NTPClient.h>
 #include <WiFiUdp.h>
@@ -66,7 +67,8 @@ const char* ntpServer = "pool.ntp.org";
 const long  gmtOffset_sec = 0;        // adjust for your timezone
 const int   daylightOffset_sec = 3600; // DST offset
 
-WebServer server(80);
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
 
 // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
 const int SUNDAY = 0;
@@ -355,65 +357,61 @@ const char index_html[] PROGMEM = R"rawliteral(
 </div>
 <script>
 window.onload=function(){
-  getLastDoseTime();
-  getCalibrationData();
+  initSocket();
 }
 
-function getLastDoseTime(){
-    let xhr = new XMLHttpRequest();
-    xhr.open("GET", "/lastdosetime");
-    xhr.onreadystatechange = function() {
-        if (this.readyState === XMLHttpRequest.DONE && this.status === 200) {
-            let myObj = JSON.parse(this.responseText);
-            console.log(myObj);
-            document.getElementById("lastDoseTimeChannel1").innerHTML = "Channel 1: " + myObj.lastDoseTimeChannel1;
-            document.getElementById("lastDoseTimeChannel2").innerHTML = "Channel 2: " + myObj.lastDoseTimeChannel2;
-            document.getElementById("lastDoseTimeChannel3").innerHTML = "Channel 3: " + myObj.lastDoseTimeChannel3;
-        }
-    };
-    xhr.open("GET", "/lastdosetime", true);
-    xhr.send();
-}
+function initSocket(){
+    var protocol = (location.protocol === 'https:') ? 'wss' : 'ws';
+    var socket = new WebSocket(protocol + '://' + location.host + '/ws');
+    window.socket = socket;
 
-function getCalibrationData(){
-    let xhr = new XMLHttpRequest();
-    xhr.open("GET", "/getcalibration");
-    xhr.onreadystatechange = function() {
-        if (this.readyState === XMLHttpRequest.DONE && this.status === 200) {
-            let myObj = JSON.parse(this.responseText);
-            console.log(myObj);
-            document.getElementById("CalibrationDataChannel1").value = myObj.calibration1;
-            document.getElementById("CalibrationDataChannel2").value = myObj.calibration2;
-            document.getElementById("CalibrationDataChannel3").value = myObj.calibration3;
+    socket.onopen = function() {
+        console.log('WebSocket open');
+        socket.send(JSON.stringify({ type: 'getLastDoseTime' }));
+        socket.send(JSON.stringify({ type: 'getCalibration' }));
+    };
+
+    socket.onmessage = function(evt) {
+        var msg = JSON.parse(evt.data);
+        console.log('WS message', msg);
+        if (msg.type === 'lastDoseTime') {
+            var d = msg.data;
+            document.getElementById('lastDoseTimeChannel1').innerHTML = 'Channel 1: ' + d.lastDoseTimeChannel1;
+            document.getElementById('lastDoseTimeChannel2').innerHTML = 'Channel 2: ' + d.lastDoseTimeChannel2;
+            document.getElementById('lastDoseTimeChannel3').innerHTML = 'Channel 3: ' + d.lastDoseTimeChannel3;
+        } else if (msg.type === 'calibrationData') {
+            var d = msg.data;
+            document.getElementById('CalibrationDataChannel1').value = d.calibration1;
+            document.getElementById('CalibrationDataChannel2').value = d.calibration2;
+            document.getElementById('CalibrationDataChannel3').value = d.calibration3;
+        } else if (msg.type === 'doseScheduling') {
+            var arr = msg.data;
+            for (let idxScheduling = 0; idxScheduling < 12; idxScheduling++) {
+                document.getElementById('monday' + idxScheduling).checked = arr[idxScheduling].monday;
+                document.getElementById('tuesday' + idxScheduling).checked = arr[idxScheduling].tuesday;
+                document.getElementById('wednesday' + idxScheduling).checked = arr[idxScheduling].wednesday;
+                document.getElementById('thursday' + idxScheduling).checked = arr[idxScheduling].thursday;
+                document.getElementById('friday' + idxScheduling).checked = arr[idxScheduling].friday;
+                document.getElementById('saturday' + idxScheduling).checked = arr[idxScheduling].saturday;
+                document.getElementById('sunday' + idxScheduling).checked = arr[idxScheduling].sunday;
+                document.getElementById('time' + idxScheduling).value = arr[idxScheduling].time;
+                document.getElementById('volume' + idxScheduling).value = arr[idxScheduling].volume;
+            }
+        } else if (msg.type === 'ack') {
+            console.log('ACK', msg.command);
         }
     };
-    xhr.open("GET", "/getcalibration", true);
-    xhr.send();
+
+    socket.onclose = function() {
+        console.log('WebSocket closed, reconnecting...');
+        setTimeout(initSocket, 2000);
+    };
 }
 
 function getDoseSchedulingTime(channelID){
-    let xhr = new XMLHttpRequest();
-    xhr.open("GET", "/getdosescheduling?channel=" + channelID);
-    xhr.onreadystatechange = function() {
-        if (this.readyState === XMLHttpRequest.DONE && this.status === 200) {
-            let myObj = JSON.parse(this.responseText);
-            console.log(myObj);
-
-            for (let idxScheduling = 0; idxScheduling < 12; idxScheduling++) {
-              document.getElementById("monday" + idxScheduling).checked = myObj[idxScheduling].monday;
-              document.getElementById("tuesday" + idxScheduling).checked = myObj[idxScheduling].tuesday;
-              document.getElementById("wednesday" + idxScheduling).checked = myObj[idxScheduling].wednesday;
-              document.getElementById("thursday" + idxScheduling).checked = myObj[idxScheduling].thursday;
-              document.getElementById("friday" + idxScheduling).checked = myObj[idxScheduling].friday;
-              document.getElementById("saturday" + idxScheduling).checked = myObj[idxScheduling].saturday;
-              document.getElementById("sunday" + idxScheduling).checked = myObj[idxScheduling].sunday;
-              document.getElementById("time" + idxScheduling).value = myObj[idxScheduling].time;
-              document.getElementById("volume" + idxScheduling).value = myObj[idxScheduling].volume;
-            }
-
-        }
-    };
-    xhr.send();
+    if (window.socket && window.socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'getDoseScheduling', channel: channelID }));
+    }
 }
 
 function openTab(evt, tabName) {
@@ -440,11 +438,11 @@ function toggleButton(buttonId) {
             if (btn.classList.contains('active')) {
                 btn.classList.remove('active');
                 btn.textContent = `Flush ${buttonId}: Off`;
-                sendFlushState(buttonId, 'on'); // Send state 'off' to ESP32
+                if (window.socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'flush', button: buttonId, state: 'off' }));
             } else {
                 btn.classList.add('active');
                 btn.textContent = `Flush ${buttonId}: On`;
-                sendFlushState(buttonId, 'off'); // Send state 'on' to ESP32
+                if (window.socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'flush', button: buttonId, state: 'on' }));
             }
         } else {
             btn.classList.remove('active');
@@ -459,25 +457,45 @@ function calibrationButton(buttonId) {
         if (index === buttonId - 1) { // Button IDs are 1-based index
             if (btn.classList.contains('active')) {
                 btn.classList.remove('active');
-                btn.textContent = `Flush ${buttonId}: Off`;
-                sendFlushState(buttonId, 'on'); // Send state 'off' to ESP32
+                btn.textContent = `Calibration ${buttonId}: Off`;
+                if (window.socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'startCalibration', channel: buttonId }));
             } else {
                 btn.classList.add('active');
-                btn.textContent = `Flush ${buttonId}: On`;
-                sendFlushState(buttonId, 'off'); // Send state 'on' to ESP32
+                btn.textContent = `Calibration ${buttonId}: On`;
+                if (window.socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'startCalibration', channel: buttonId }));
             }
         } else {
             btn.classList.remove('active');
-            btn.textContent = `Flush ${index + 1}: Off`;
+            btn.textContent = `Calibration ${index + 1}: Off`;
         }
     });
 }
 
-function sendFlushState(buttonId, state) {
-    var xhr = new XMLHttpRequest();
-    xhr.open("GET", `/flush?button=${buttonId}&state=${state}`, true);
-    xhr.send();
-}
+// Intercept schedule form submit and send via WebSocket
+document.getElementById('formChannel').addEventListener('submit', function(e){
+    e.preventDefault();
+    var selected = document.querySelector('input[name="channel"]:checked').value;
+    var dataArray = [];
+    for (var idx = 0; idx < 12; idx++) {
+        dataArray.push({
+            time: document.getElementById('time' + idx).value || "",
+            volume: parseInt(document.getElementById('volume' + idx).value) || 0,
+            monday: document.getElementById('monday' + idx).checked ? 1 : 0,
+            tuesday: document.getElementById('tuesday' + idx).checked ? 1 : 0,
+            wednesday: document.getElementById('wednesday' + idx).checked ? 1 : 0,
+            thursday: document.getElementById('thursday' + idx).checked ? 1 : 0,
+            friday: document.getElementById('friday' + idx).checked ? 1 : 0,
+            saturday: document.getElementById('saturday' + idx).checked ? 1 : 0,
+            sunday: document.getElementById('sunday' + idx).checked ? 1 : 0
+        });
+    }
+    if (window.socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: 'setChannelScheduling', channel: parseInt(selected), data: dataArray }));
+    } else {
+        alert('WebSocket not connected');
+    }
+});
+
 </script>
 </body>
 </html>
@@ -851,139 +869,108 @@ void WebServerTask(void* param) {
 
   ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
 
-  server.on("/", HTTP_GET, []() {
-    server.sendHeader("Connection", "close");
-    server.send(200, "text/html", index_html);
-  });
-  // Request for the latest sensor readings
-  server.on("/lastdosetime", HTTP_GET, []() {
-    String json = getLastDoseTime();
-    Serial.println(json);
-    server.send(200, "application/json", json);
-  });
-
-  server.on("/getdosescheduling", HTTP_GET, []() {
-    if (server.hasArg("channel")) {
-      uint8_t requestedChannel = (uint8_t)server.arg("channel").toInt();
-      String json = getSchedulerData(requestedChannel - 1);
-      server.send(200, "application/json", json);
-    } else {
-      server.send(200, "text/plain", "No channel received");
-    }
-  });
-
-  server.on("/getcalibration", HTTP_GET, []() {
-    String json = getCalibrationData();
-    Serial.println(json);
-    server.send(200, "application/json", json);
-  });
-
-
-  server.on("/calibration", HTTP_GET, []() {
-    bool bValidData = 0;
-    for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
-      String strIdxChannel = String(idxChannel + 1, DEC);
-      if (server.hasArg("CalibrationDataChannel" + strIdxChannel)) {
-        uint32_t calibrationVolumeMlPerMinute = (uint32_t)server.arg("CalibrationDataChannel" + strIdxChannel).toInt();
-        dosingData[idxChannel].factor = calibrationVolumeMlPerMinute / 25;  // Rotations per calibration
-        bValidData = 1;
+  // WebSocket event handler
+  ws.onEvent([](AsyncWebSocket * serverWS, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+    if (type == WS_EVT_CONNECT) {
+      Serial.printf("WebSocket client connected: %u\n", client->id());
+    } else if (type == WS_EVT_DISCONNECT) {
+      Serial.printf("WebSocket client disconnected: %u\n", client->id());
+    } else if (type == WS_EVT_DATA) {
+      String msg;
+      for (size_t i = 0; i < len; i++) msg += (char)data[i];
+      Serial.println("WS recv: " + msg);
+      JSONVar jmsg = JSON.parse(msg);
+      if (JSON.typeof(jmsg) == "undefined") {
+        client->text("{\"type\":\"error\",\"message\":\"invalid json\"}");
+        return;
       }
-    }
-    // write EEPROM
-    if (bValidData) {
-      write_eeprom_data();
-    }
-    server.send(200, "text/plain", "/");
-  });
-
-  // Route for root / web page
-  server.on("/setWiFi", HTTP_POST, []() {
-    if (server.hasArg("ssid") && server.hasArg("password")) {
-      // overwrite EEPROM
-      writeWifiCredentials(server.arg("ssid"), server.arg("password"));
-      // TODO sync retsart with other core
-      server.send(200, "text/plain", "WiFi settings updated");
-      esp_restart();
-    } else {
-      server.send(200, "text/plain", "WiFi settings update failed TODO");
-    }
-  });
-
-
-  server.on("/flush", HTTP_GET, []() {
-    if (server.hasArg("button") && server.hasArg("state")) {
-      mode = MODE_FLUSH;
-      if (server.arg("state").compareTo("on")) {
-        channel = (uint8_t)server.arg("button").toInt() - 1;
-        Serial.print("Activating Flush: ");
-        Serial.println(channel + 1);
+      String t = (const char*)jmsg["type"];
+      if (t == "getLastDoseTime") {
+        String payload = getLastDoseTime();
+        String out = String("{\"type\":\"lastDoseTime\",\"data\":") + payload + String("}");
+        client->text(out);
+      } else if (t == "getCalibration") {
+        String payload = getCalibrationData();
+        String out = String("{\"type\":\"calibrationData\",\"data\":") + payload + String("}");
+        client->text(out);
+      } else if (t == "getDoseScheduling") {
+        uint8_t ch = (uint8_t)jmsg["channel"];
+        String payload = getSchedulerData(ch - 1);
+        String out = String("{\"type\":\"doseScheduling\",\"channel\":") + String(ch) + String(",\"data\":") + payload + String("}");
+        client->text(out);
+      } else if (t == "flush") {
+        uint8_t button = (uint8_t)jmsg["button"];
+        String state = (const char*)jmsg["state"];
+        mode = MODE_FLUSH;
+        if (state == "on") {
+          channel = button - 1;
+          Serial.printf("Activating Flush: %d\n", channel + 1);
+        } else {
+          channel = 255;
+          Serial.println("Turning Flush off");
+        }
+        client->text("{\"type\":\"ack\",\"command\":\"flush\"}");
+              } else if (t == "startCalibration") {
+                channel = (uint8_t)jmsg["channel"] - 1;
+                mode = MODE_CALIBRATION;
+                client->text("{\"type\":\"ack\",\"command\":\"startCalibration\"}");
+              } else if (t == "setChannelScheduling") {
+        if (JSON.typeof(jmsg["channel"]) != "undefined" && JSON.typeof(jmsg["data"]) != "undefined") {
+          uint8_t writeChannel = (uint8_t)jmsg["channel"] - 1;
+          JSONVar data = jmsg["data"];
+          for (int idxScheduling = 0; idxScheduling < NUM_DOSE_SETTINGS; idxScheduling++) {
+            String strTime = (const char*)data[idxScheduling]["time"];
+            uint8_t hour = 255, minute = 255;
+            uint16_t volume = 0;
+            if (strTime.length() > 0) {
+              int colonIndex = strTime.indexOf(':');
+              hour = strTime.substring(0, colonIndex).toInt();
+              minute = strTime.substring(colonIndex + 1).toInt();
+            }
+            volume = (uint16_t)data[idxScheduling]["volume"];
+            dosingData[writeChannel].dose[idxScheduling] = 0;
+            dosingData[writeChannel].dose[idxScheduling] += minute;
+            dosingData[writeChannel].dose[idxScheduling] += hour << 6;
+            dosingData[writeChannel].dose[idxScheduling] += ((uint8_t)data[idxScheduling]["monday"]) << 11;
+            dosingData[writeChannel].dose[idxScheduling] += ((uint8_t)data[idxScheduling]["tuesday"]) << 12;
+            dosingData[writeChannel].dose[idxScheduling] += ((uint8_t)data[idxScheduling]["wednesday"]) << 13;
+            dosingData[writeChannel].dose[idxScheduling] += ((uint8_t)data[idxScheduling]["thursday"]) << 14;
+            dosingData[writeChannel].dose[idxScheduling] += ((uint8_t)data[idxScheduling]["friday"]) << 15;
+            dosingData[writeChannel].dose[idxScheduling] += ((uint8_t)data[idxScheduling]["saturday"]) << 16;
+            dosingData[writeChannel].dose[idxScheduling] += ((uint8_t)data[idxScheduling]["sunday"]) << 17;
+            dosingData[writeChannel].dose[idxScheduling] += ((uint32_t)volume) << 18;
+          }
+          write_eeprom_data();
+          client->text("{\"type\":\"ack\",\"command\":\"setChannelScheduling\"}");
+        }
+      } else if (t == "setCalibration") {
+        if (JSON.typeof(jmsg["data"]) != "undefined") {
+          JSONVar data = jmsg["data"];
+          for (int idxChannel = 0; idxChannel < NUM_CHANNELS; idxChannel++) {
+            dosingData[idxChannel].factor = (uint32_t)data["calibration" + String(idxChannel + 1)] / 25;
+          }
+          write_eeprom_data();
+          client->text("{\"type\":\"ack\",\"command\":\"setCalibration\"}");
+        }
       } else {
-        channel = 255;
-        Serial.println("Turning Flush off: ");
+        client->text("{\"type\":\"error\",\"message\":\"unknown command\"}");
       }
-      // Code to activate the specific flush and deactivate others
-    }
-    server.send(200, "text/plain", "Command received");
-  });
-
-  server.on("/setchannelschedulingdata", HTTP_GET, []() {
-    Serial.println("setchannelschedulingdata");
-    if (server.hasArg("channel")) {
-      uint8_t writeChannel = (uint8_t)server.arg("channel").toInt() - 1;
-
-      for (int idxScheduling = 0; idxScheduling < NUM_DOSE_SETTINGS; idxScheduling++) {
-
-        String strIdxScheduling = String(idxScheduling, DEC);
-
-        uint8_t hour = 255;
-        uint8_t minute = 255;
-        uint16_t volume = 0;
-
-        if (server.hasArg("time" + strIdxScheduling)) {
-          String strTime = server.arg("time" + strIdxScheduling);
-          Serial.println(strTime);
-          uint8_t colonIndex = strTime.indexOf(':');
-
-          hour = strTime.substring(0, colonIndex).toInt();
-          minute = strTime.substring(colonIndex + 1).toInt();
-        }
-        if (server.hasArg("volume" + strIdxScheduling)) {
-          volume = (uint16_t)server.arg("volume" + strIdxScheduling).toInt();
-        }
-
-        // use data as efficient as possible
-        // 14 bit volume
-        //  7 bit weekday
-        //  5 bit hour
-        //  6 bit minute
-        dosingData[writeChannel].dose[idxScheduling] = 0;
-        dosingData[writeChannel].dose[idxScheduling] += minute;
-        dosingData[writeChannel].dose[idxScheduling] += hour << 6;
-
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("monday" + strIdxScheduling) << 11;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("tuesday" + strIdxScheduling) << 12;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("wednesday" + strIdxScheduling) << 13;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("thursday" + strIdxScheduling) << 14;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("friday" + strIdxScheduling) << 15;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("saturday" + strIdxScheduling) << 16;
-        dosingData[writeChannel].dose[idxScheduling] += server.hasArg("sunday" + strIdxScheduling) << 17;
-
-        dosingData[writeChannel].dose[idxScheduling] += volume << 18;
-      }
-      // write EEPROM
-      write_eeprom_data();
-    } else {
-      server.send(200, "text/plain", "Channel not found");
     }
   });
 
-  // Start server
+  server.addHandler(&ws);
+
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+    request->send_P(200, "text/html", index_html);
+  });
+
   server.begin();
+
   for (;;) {
-    server.handleClient();
     ArduinoOTA.handle();
     esp_task_wdt_reset();
     esp_task_wdt_reset_user(WebTaskWatchdog);
+    delay(10);
   }
 }
 
