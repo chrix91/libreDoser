@@ -1233,7 +1233,7 @@ void emergency_stop(uint8_t channel) {
 }
 
 void enable_motor(uint8_t channel, bool state) {
-  Serial.print("emergency_stop ");
+  Serial.print("enable_motor ");
   Serial.println(channel);
 
   uint8_t payload[1] = { (uint8_t)state };
@@ -1475,6 +1475,10 @@ void MotorDriverTask(void *param) {
     delay(100);
 
     set_subdivision(channel, PULSES_PER_REVOLUTION / 200);
+
+    delay(100);
+
+    enable_motor(channel, true);
 
     delay(100);
 
